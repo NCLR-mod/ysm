@@ -699,17 +699,23 @@ pub fn read_v4(data: &[u8]) -> Result<V4Container, String> {
         let _name = properties.short_string()?;
     }
 
+    // Container 0.1.x (pre-1.0) is the current YSGP2 schema; reject unknown
+    // future majors rather than silently mis-decoding their chunk tables.
+    if major > 1 || (major == 0 && minor > 1) {
+        return Err(format!("YSGP2 container version {major}.{minor}.{patch} is not supported"));
+    }
+
     let mut table = V4Cursor::new(data, table_offset);
     let mut entries = Vec::new();
     let mut cursor = data_offset;
-    for _ in 0..chunk_count {
+    for index in 0..chunk_count {
         let type_ = table.short_string()?;
         let encoding = table.short_string()?;
         let size = table.i32()?;
         let decode_size = table.i32()?;
         let _flags = table.i32()?;
         let shift = table.u8()?;
-        table.take(32)?;
+        let hash: [u8; 32] = table.take(32)?.try_into().unwrap();
         if size < 0 || shift > 8 {
             return Err("YSGP2 chunk table has an invalid entry".into());
         }
@@ -718,19 +724,30 @@ pub fn read_v4(data: &[u8]) -> Result<V4Container, String> {
         if offset > data.len() || size as usize > data.len() - offset {
             return Err("YSGP2 chunk data is out of bounds".into());
         }
+        if index == 0 {
+            // `AssetContainerReader`: the first chunk must be `verification`,
+            // with a zero hash and a 32-byte BLAKE3 preamble digest plus a
+            // little-endian signature length.
+            if type_ != "verification" || hash != [0u8; 32] || size < 34 || shift != 0 {
+                return Err("YSGP2 verification chunk descriptor is invalid".into());
+            }
+        }
         cursor = offset + size as usize;
-        entries.push((type_, encoding, offset, size as usize, decode_size));
+        entries.push((type_, encoding, offset, size as usize, decode_size, hash));
+    }
+    if entries.first().is_none_or(|(type_, ..)| type_ != "verification") {
+        return Err("YSGP2 verification chunk is missing".into());
     }
 
     let mut chunks = Vec::new();
-    for (type_, encoding, offset, size, decode_size) in entries {
-        let stored = &data[offset..offset + size];
+    for (index, (type_, encoding, offset, size, decode_size, hash)) in entries.iter().enumerate() {
+        let stored = &data[*offset..*offset + *size];
         let payload = if encoding == "zstd" {
-            if decode_size < 0 || decode_size as usize > V4_MAX_DECODED_CHUNK {
+            if *decode_size < 0 || *decode_size as usize > V4_MAX_DECODED_CHUNK {
                 return Err(format!("YSGP2 chunk {type_} has an invalid decode size"));
             }
             let decoded = zstd_decompress(stored)?;
-            if decoded.len() != decode_size as usize {
+            if decoded.len() != *decode_size as usize {
                 return Err(format!(
                     "YSGP2 chunk {type_} decoded to {} bytes, expected {decode_size}",
                     decoded.len()
@@ -740,7 +757,23 @@ pub fn read_v4(data: &[u8]) -> Result<V4Container, String> {
         } else {
             stored.to_vec()
         };
-        chunks.push((type_, payload));
+        if index == 0 {
+            if encoding != "BLAKE3" {
+                return Err(format!("YSGP2 verification method {encoding} is not supported"));
+            }
+            let expected: [u8; 32] = payload[..32].try_into().unwrap();
+            let sig_len = u16::from_le_bytes(payload[32..34].try_into().unwrap());
+            if sig_len != 0 {
+                return Err("YSGP2 verification signature length is invalid".into());
+            }
+            let actual = blake3::hash(&data[..data_offset]);
+            if actual.as_bytes() != &expected {
+                return Err("YSGP2 preamble verification failed".into());
+            }
+        } else if hash != &[0u8; 32] && blake3::hash(&payload).as_bytes() != hash {
+            return Err(format!("YSGP2 chunk {type_} data hash mismatch"));
+        }
+        chunks.push((type_.clone(), payload));
     }
 
     let mut version = format!("{major}.{minor}.{patch}");
