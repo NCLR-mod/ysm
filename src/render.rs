@@ -1,9 +1,12 @@
-//! Drawing a YSM model in a `render_player_pre` frame: bone hierarchy, cube faces and the
-//! animation state machine.
+//! Drawing a YSM model in a `render_player_pre` frame: bone hierarchy, cube faces,
+//! animation controllers, spring physics and animation cue sampling.
+
 use crate::anim::{AnimFile, Animation};
+use crate::controller::{self, ControllerFile};
 use crate::geo::{Bone, Model};
 use crate::math::Affine;
-use crate::molang::Vars;
+use crate::molang::{self, Vars};
+use crate::physics::PhysicsBank;
 use mod_api::BlockEntityDrawContext;
 use std::collections::HashMap;
 
@@ -20,19 +23,49 @@ pub struct PoseInput {
     pub on_ground: bool,
 }
 
-/// One player's running animation: which animation and when it started (in `age` ticks).
+/// One player's running animation, controller state and physics springs.
 #[derive(Default)]
 pub struct AnimMemory {
     pub name: String,
     pub start: f64,
+    pub controller: Option<controller::Runtime>,
+    pub physics: PhysicsBank,
+    pub last_tick: f64,
 }
 
-/// Picks the animation for this frame from the player's state (YSM's main controller priority)
-/// and returns it with its local tick.
+/// `(kind, effect)` where kind is `sound` or `particle`.
+pub type Cue = (String, String);
+
+/// The Molang query variables every frame exposes to controllers and channels.
+pub fn base_vars(pose: &PoseInput, tick: f64) -> Vec<(&'static str, f64)> {
+    let clamped_yaw = -pose.head_yaw.clamp(-85.0, 85.0);
+    vec![
+        ("query.anim_time", tick / 20.0),
+        ("query.life_time", pose.age / 20.0),
+        ("query.modified_distance_moved", f64::from(pose.walk_position)),
+        ("query.walk_distance", f64::from(pose.walk_position)),
+        ("query.ground_speed", f64::from(pose.walk_speed)),
+        ("query.is_on_ground", f64::from(pose.on_ground)),
+        ("query.is_moving", f64::from(pose.walk_speed > 0.05)),
+        ("query.hurt_time", f64::from(pose.hurt_time)),
+        ("query.head_x_rotation", f64::from(clamped_yaw)),
+        ("query.head_y_rotation", f64::from(-pose.pitch)),
+        ("query.body_y_rotation", f64::from(pose.body_yaw)),
+        ("ysm.head_yaw", f64::from(clamped_yaw)),
+        ("ysm.head_pitch", f64::from(-pose.pitch)),
+        ("ysm.hurt_time", f64::from(pose.hurt_time)),
+    ]
+}
+
+/// Picks the animation for this frame from the player's state and controller
+/// state machine, and returns it with its local tick.
 pub fn choose<'a>(
     anims: &'a AnimFile,
-    pose: &PoseInput,
+    controllers: &ControllerFile,
     memory: &mut AnimMemory,
+    pose: &PoseInput,
+    vars: &mut Vars<'_>,
+    now: f64,
 ) -> Option<(&'a Animation, f64)> {
     let desired = if pose.death_time > 0 {
         "death"
@@ -45,20 +78,37 @@ pub fn choose<'a>(
     } else {
         "idle"
     };
-    let name = if anims.get(desired).is_some() {
-        desired.to_owned()
-    } else if anims.get("idle").is_some() {
-        "idle".to_owned()
+
+    let controller_anim = controllers
+        .get("player.post_main")
+        .or_else(|| controllers.controllers.first())
+        .and_then(|controller| {
+            let runtime = memory
+                .controller
+                .get_or_insert_with(|| controller::Runtime::new(controller, now));
+            let (names, _) = runtime.update(controllers, vars, pose.age, pose.walk_speed > 0.05);
+            names.iter().find_map(|name| anims.get(name).map(|a| (name.clone(), a)))
+        });
+
+    let (name, animation) = if let Some((name, animation)) = controller_anim {
+        (name, animation)
     } else {
-        let mut names: Vec<&String> = anims.animations.keys().collect();
-        names.sort();
-        (*names.first()?).clone()
+        let name = if anims.get(desired).is_some() {
+            desired.to_owned()
+        } else if anims.get("idle").is_some() {
+            "idle".to_owned()
+        } else {
+            let mut names: Vec<&String> = anims.animations.keys().collect();
+            names.sort();
+            (*names.first()?).clone()
+        };
+        let animation = anims.get(&name)?;
+        (name, animation)
     };
     if memory.name != name {
-        memory.name = name.clone();
+        memory.name = name;
         memory.start = pose.age;
     }
-    let animation = anims.get(&name)?;
     let mut tick = (pose.age - memory.start).max(0.0);
     if animation.looping && animation.length > 0.0 {
         tick %= animation.length;
@@ -80,34 +130,53 @@ fn bone_matrix(bone: &Bone, rot: [f32; 3], pos: [f32; 3], scale: [f32; 3]) -> Af
     m
 }
 
+fn collect_cues(
+    animation: &Animation,
+    kind: &str,
+    cues: &[(f64, String)],
+    previous: f64,
+    tick: f64,
+    out: &mut Vec<Cue>,
+) {
+    if tick < previous {
+        return;
+    }
+    for (at, effect) in cues {
+        if *at >= previous && *at <= tick {
+            out.push((kind.to_owned(), effect.clone()));
+        }
+    }
+}
+
 /// Draws the model with the chosen texture sprites (normal and, for mirrored faces, the
-/// horizontally flipped copy) into `draw`'s entity frame.
+/// horizontally flipped copy) into `draw`'s entity frame, and returns animation cues.
 pub fn draw(
     model: &Model,
     animation: Option<(&Animation, f64)>,
     pose: &PoseInput,
     sprite: &str,
     mirror_sprite: Option<&str>,
+    physics: &mut PhysicsBank,
     draw: &mut dyn BlockEntityDrawContext,
-) {
+) -> Vec<Cue> {
     let tick = animation.map_or(0.0, |(_, tick)| tick);
-    let clamped_yaw = -pose.head_yaw.clamp(-85.0, 85.0);
-    let values: [(&str, f64); 14] = [
-        ("query.anim_time", tick / 20.0),
-        ("query.life_time", pose.age / 20.0),
-        ("query.modified_distance_moved", f64::from(pose.walk_position)),
-        ("query.walk_distance", f64::from(pose.walk_position)),
-        ("query.ground_speed", f64::from(pose.walk_speed)),
-        ("query.is_on_ground", if pose.on_ground { 1.0 } else { 0.0 }),
-        ("query.is_moving", if pose.walk_speed > 0.05 { 1.0 } else { 0.0 }),
-        ("query.hurt_time", f64::from(pose.hurt_time)),
-        ("query.head_x_rotation", f64::from(clamped_yaw)),
-        ("query.head_y_rotation", f64::from(-pose.pitch)),
-        ("query.body_y_rotation", f64::from(pose.body_yaw)),
-        ("ysm.head_yaw", f64::from(clamped_yaw)),
-        ("ysm.head_pitch", f64::from(-pose.pitch)),
-        ("ysm.hurt_time", f64::from(pose.hurt_time)),
-    ];
+    let mut cues = Vec::new();
+    if let Some((anim, _)) = animation {
+        collect_cues(anim, "sound", &anim.sound_effects, 0.0, tick, &mut cues);
+        collect_cues(anim, "particle", &anim.particle_effects, 0.0, tick, &mut cues);
+    }
+
+    let values = base_vars(pose, tick);
+    let mut vars = Vars::new(&values);
+    if !physics.is_empty() {
+        let dt = (pose.age / 20.0).min(0.1);
+        let stepped = physics.step(&|name| vars.get(name), dt);
+        for (name, value) in stepped {
+            vars.set(&format!("variable.{name}"), value);
+            vars.set(&name, value);
+        }
+    }
+
     let bone_anims: HashMap<&str, &crate::anim::BoneAnim> = animation
         .map(|(animation, _)| {
             animation
@@ -118,7 +187,6 @@ pub fn draw(
         })
         .unwrap_or_default();
 
-    // Local and world transforms per bone.
     let mut world = vec![Affine::IDENTITY; model.bones.len()];
     let mut stack: Vec<usize> = model.roots.clone();
     while let Some(index) = stack.pop() {
@@ -127,7 +195,6 @@ pub fn draw(
         let mut pos = [0.0f32; 3];
         let mut scale = [1.0f32; 3];
         if let Some(bone_anim) = bone_anims.get(bone.name.as_str()) {
-            let mut vars = Vars::new(&values);
             if !bone_anim.rotation.is_empty() {
                 let r = bone_anim.rotation.sample(tick, true, &mut vars);
                 rot = [rot[0] + r[0], rot[1] + r[1], rot[2] + r[2]];
@@ -139,7 +206,6 @@ pub fn draw(
                 scale = bone_anim.scale.sample(tick, false, &mut vars);
             }
         }
-        // `CustomPlayerModel.codeAnimation`: the head follows the look direction.
         if bone.name == "Head" {
             rot[0] += (-pose.pitch).to_radians();
             rot[1] += (-pose.head_yaw.clamp(-85.0, 85.0)).to_radians();
@@ -155,7 +221,6 @@ pub fn draw(
     }
 
     let (ws, hs) = (model.width_scale, model.height_scale);
-    // YSM model space (blocks) to the hook's frame: +z the way the entity faces, +x its left.
     let to_frame = |p: [f32; 3]| -> [f32; 3] {
         let x = p[0] * ws;
         let y = p[1] * hs + 0.01;
@@ -176,7 +241,6 @@ pub fn draw(
             let matrix = world[index].mul(&cube_matrix);
             for quad in &cube.quads {
                 let corners = quad.corners.map(|corner| to_frame(matrix.point(corner)));
-                // YSM's GeoQuad order is [TR, TL, BL, BR]; the hook wants [TL, BL, BR, TR].
                 let ordered = [corners[1], corners[2], corners[3], corners[0]];
                 let uv = [
                     quad.uv[0] * 16.0,
@@ -193,4 +257,16 @@ pub fn draw(
             }
         }
     }
+    cues
+}
+
+/// Evaluates a Molang condition against a frame's base variables.
+pub fn eval_condition(expr: &str, pose: &PoseInput, tick: f64) -> bool {
+    let values = base_vars(pose, tick);
+    let mut vars = Vars::new(&values);
+    let normalized = expr
+        .replace("q.", "query.")
+        .replace("v.", "variable.")
+        .replace("c.", "ctrl.");
+    molang::parse(&normalized).is_ok_and(|p| p.eval(&mut vars) != 0.0)
 }
