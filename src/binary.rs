@@ -309,6 +309,8 @@ fn parse_animations(reader: &mut Reader<'_>, format: u32) -> Result<AnimFile, St
             name.clone(),
             Animation {
                 name,
+                sound_effects: Vec::new(),
+                particle_effects: Vec::new(),
                 length,
                 looping: loop_mode == 1,
                 hold: loop_mode == 3,
