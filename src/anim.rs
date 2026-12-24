@@ -15,6 +15,7 @@ pub enum LoopKind {
 pub enum ValueSource {
     Const(f64),
     Expr(Program),
+    Bytecode(crate::semaweave::Program),
 }
 
 impl ValueSource {
@@ -22,6 +23,7 @@ impl ValueSource {
         match self {
             Self::Const(value) => *value,
             Self::Expr(program) => program.eval(vars),
+            Self::Bytecode(program) => program.eval(vars),
         }
     }
 }
