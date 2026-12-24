@@ -16,6 +16,7 @@ png = "0.18"
 image-webp = "0.2"
 base64 = "0.22"
 ruzstd = "0.9"
+blake3 = "=1.8.9"
 zip = { version = "=0.6.6", default-features = false, features = ["deflate"] }
 bit-set = "0.6"
 byteorder = "1.5"
