@@ -7,6 +7,11 @@
 //! "Import .ysm" button that asks the launcher for its native file picker
 //! (`ClientHost::pick_data_files`).
 mod anim;
+mod controller;
+mod events;
+mod physics;
+mod render_ext;
+mod ysm_commands;
 mod binary;
 mod city;
 mod crypto;
@@ -98,6 +103,33 @@ struct ScreenWidgets {
     next: WidgetId,
     rect: [f32; 4],
 }
+
+impl ysm_commands::CommandState for State {
+    fn models(&self) -> &[model::ModelEntry] { &self.models }
+    fn selected(&self) -> Option<&str> { self.selected.as_deref() }
+    fn texture_index(&self) -> usize { self.texture_index }
+    fn select_model(&mut self, model: &str, texture: usize) {
+        self.selected = Some(model.to_owned());
+        self.texture_index = texture;
+        self.dirty = true;
+    }
+    fn mark_reload(&mut self) {
+        self.seen.clear();
+        self.pending.clear();
+        self.loaded = false;
+    }
+    fn reset_physics(&mut self) {
+        let physics = self.models.iter()
+            .find(|m| Some(m.id.as_str()) == self.selected.as_deref())
+            .map(|m| m.physics.clone())
+            .unwrap_or_default();
+        for memory in self.anims.values_mut() { memory.physics = physics.clone(); }
+    }
+    fn debug(&self) -> bool { DEBUG.load(Ordering::Relaxed) }
+    fn set_debug(&mut self, value: bool) { DEBUG.store(value, Ordering::Relaxed); }
+}
+
+static DEBUG: AtomicBool = AtomicBool::new(false);
 
 impl Default for State {
     fn default() -> Self {
@@ -793,6 +825,15 @@ impl Hooks for Ysm {
         } else if with_state(|state| state.preview_uploaded.take().is_some()) {
             let _ = host.free_dynamic_texture(&Identifier::parse("ysm:preview/selected").unwrap());
         }
+        if let Some((model, texture)) = events::take_selection_request() {
+            with_state(|state| {
+                if state.models.iter().any(|m| m.id == model) {
+                    state.selected = Some(model.clone());
+                    state.texture_index = texture;
+                    state.dirty = true;
+                }
+            });
+        }
         if host.consume_click(MOD, KEY_MENU) {
             if host.mod_screen() == Some(MOD) {
                 host.mod_screen_close(MOD);
@@ -872,6 +913,55 @@ impl Hooks for Ysm {
         });
     }
 
+    fn register_client_commands(&self, _host: &mut dyn ClientHost, event: &mut mod_api::RegisterClientCommandsEvent<'_>) {
+        ysm_commands::register(event);
+    }
+
+    fn command(&self, host: &mut dyn ClientHost, event: &mut mod_api::CommandEvent<'_>) -> Flow {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut()
+            && ysm_commands::run(host, state, event.command)
+        {
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn mod_event(&self, host: &dyn ClientHost, event: &mut mod_api::ModEventEvent<'_>) {
+        events::on_event(host, event.name, event.payload, event.response);
+    }
+
+    fn render_arm(&self, host: &dyn ClientHost, event: &mut mod_api::RenderArmEvent<'_>) -> Flow {
+        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_ref() {
+            render_ext::arm(host, event, state);
+            if event.cancelled { return Flow::Cancel; }
+        }
+        Flow::Continue
+    }
+
+    fn render_worn_equipment(&self, host: &dyn ClientHost, event: &mut mod_api::RenderWornEquipmentEvent<'_>) {
+        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_ref() {
+            render_ext::worn_equipment(host, event, state);
+        }
+    }
+
+    fn render_first_person_body(&self, host: &dyn ClientHost, event: &mut mod_api::RenderFirstPersonBodyEvent<'_>) {
+        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_ref() {
+            render_ext::first_person_body(host, event, state);
+        }
+    }
+
+    fn entity_outline(&self, host: &dyn ClientHost, event: &mut mod_api::EntityOutlineEvent<'_>) {
+        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_ref() {
+            render_ext::outline(host, event, state);
+        }
+    }
+
     fn render_player_pre(
         &self,
         host: &dyn ClientHost,
@@ -910,9 +1000,15 @@ impl Hooks for Ysm {
         }
         let sprite = active.sprite.clone();
         let mirror = active.mirror.clone();
-        let memory = state.anims.entry(player.id).or_default();
         let entry = &state.models[index];
-        let animation = render::choose(&entry.anims, &pose, memory);
+        let memory = state.anims.entry(player.id).or_default();
+        if memory.physics.is_empty() && !entry.physics.is_empty() {
+            memory.physics = entry.physics.clone();
+        }
+        let now = host.millis();
+        let values = render::base_vars(&pose, pose.age - memory.start);
+        let mut vars = crate::molang::Vars::new(&values);
+        let animation = render::choose(&entry.anims, &entry.controllers, memory, &pose, &mut vars, now as f64);
         state.pose_debug = Some((
             pose.age,
             pose.walk_speed,
@@ -922,7 +1018,6 @@ impl Hooks for Ysm {
         ));
         // Log the pose twice a second: the player cannot read the menu's debug
         // line while walking, but the log captures the walk afterward.
-        let now = host.millis();
         if now - state.last_pose_log >= 250 {
             state.last_pose_log = now;
             state.pose_history.push((
@@ -934,14 +1029,23 @@ impl Hooks for Ysm {
                 state.pose_history.remove(0);
             }
         }
-        render::draw(
+        let cues = render::draw(
             &entry.geo,
             animation,
             &pose,
             &sprite,
             mirror.as_deref(),
+            &mut memory.physics,
             &mut *event.draw,
         );
+        memory.last_tick = animation.map_or(0.0, |(_, tick)| tick);
+        for (kind, effect) in cues {
+            events::emit(
+                host,
+                events::CUE,
+                &format!("{{\"kind\":\"{kind}\",\"effect\":\"{effect}\",\"model\":\"{}\",\"uuid\":\"{:?}\"}}", entry.id, player.id),
+            );
+        }
         event.cancelled = true;
         Flow::Cancel
     }
