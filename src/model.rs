@@ -258,10 +258,17 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
             textures,
         });
     }
+    return load_files(id, container.files);
+}
+
+/// Loads a loose model file set (`main.json`, `main.animation.json`, PNG/WebP
+/// textures) as found in V1/V2 containers, `.zip`/`.7z` archives and raw
+/// model folders.
+pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry, String> {
     let mut main_json: Option<Vec<u8>> = None;
     let mut anim_json: Option<Vec<u8>> = None;
     let mut textures = Vec::new();
-    for (name, bytes) in container.files {
+    for (name, bytes) in files {
         let lower = name.to_ascii_lowercase();
         let base = base_name(&lower);
         if base == "main.json" {
@@ -281,9 +288,6 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
             }
         }
     }
-    let anims_raw = anim_json
-        .as_ref()
-        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
     let main_json = main_json.ok_or("container has no main.json")?;
     let geo = geo::parse(&String::from_utf8_lossy(&main_json))?;
     let anims = match anim_json {
