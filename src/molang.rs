@@ -54,7 +54,7 @@ impl<'a> Vars<'a> {
             locals: HashMap::new(),
         }
     }
-    fn get(&self, name: &str) -> f64 {
+    pub(crate) fn get(&self, name: &str) -> f64 {
         if let Some(v) = self.locals.get(name) {
             return *v;
         }
@@ -62,6 +62,9 @@ impl<'a> Vars<'a> {
             .iter()
             .find(|(key, _)| *key == name)
             .map_or(0.0, |(_, v)| *v)
+    }
+    pub(crate) fn set(&mut self, name: &str, value: f64) {
+        self.locals.insert(name.to_owned(), value);
     }
 }
 
@@ -435,7 +438,7 @@ fn arg(args: &[f64], index: usize) -> f64 {
     args.get(index).copied().unwrap_or(0.0)
 }
 
-fn call(name: &str, args: &[f64]) -> f64 {
+pub(crate) fn call(name: &str, args: &[f64]) -> f64 {
     match name {
         // The parser remaps sin/cos to the degree-based functions (`SinDegrees`/`CosDegrees`).
         "sin" | "math.sin" => (arg(args, 0) / 180.0 * std::f64::consts::PI).sin(),
