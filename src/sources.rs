@@ -236,7 +236,7 @@ fn extract_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         if !entry.is_file() {
             continue;
         }
-        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+        let name = entry.name().to_owned();
         if name.contains("..") || name.starts_with('/') {
             continue;
         }
@@ -254,10 +254,10 @@ fn extract_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 }
 
 fn extract_7z(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let mut archive = sevenz_rust::SevenZReader::new(
+    let mut archive = crate::sevenz::SevenZReader::new(
         std::io::Cursor::new(bytes),
         bytes.len() as u64,
-        sevenz_rust::Password::from(""),
+        crate::sevenz::Password::from(""),
     )
     .map_err(|e| e.to_string())?;
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
@@ -271,7 +271,7 @@ fn extract_7z(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
                 return Ok(true);
             }
             let mut buf = Vec::new();
-            std::io::copy(reader, &mut buf).map_err(sevenz_rust::Error::io)?;
+            std::io::copy(reader, &mut buf).map_err(crate::sevenz::Error::io)?;
             if out.len() < MAX_FILES
                 && out.iter().map(|(_, b)| b.len()).sum::<usize>() + buf.len() <= MAX_BYTES
             {
