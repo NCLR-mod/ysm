@@ -18,9 +18,10 @@ mod ysgp2;
 mod render;
 mod semaweave;
 mod preview;
+mod sources;
 
 use mod_api::{
-    ClientHost, ClientTickPreEvent, ConfigEntryKind, ConfigPath, DataFileImport,
+    ClientHost, ClientTickPreEvent, ConfigPath, DataFileImport,
     DynamicTextureError, Flow, GuiEntity, GuiEntityLook, GuiEntityView, Hooks, Identifier,
     KeyRegistration, Registrar, RegistrationContext, RenderPlayerPreEvent,
     ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
@@ -241,39 +242,6 @@ fn data_path(name: &str) -> Option<ConfigPath> {
     ConfigPath::new(name).ok()
 }
 
-/// Lists `.ysm` files in the mod's data folder.
-fn scan_ysm_files(host: &dyn ClientHost) -> Vec<(String, u64)> {
-    let mut out = Vec::new();
-    let mut after: Option<String> = None;
-    loop {
-        let page = match host
-            .data_files()
-            .list(&ConfigPath::root(), after.as_deref(), 256)
-        {
-            Ok(page) => page,
-            Err(error) => {
-                log::warn!("ysm: cannot list data files: {error:?}");
-                break;
-            }
-        };
-        if page.is_empty() {
-            break;
-        }
-        for entry in page {
-            after = Some(entry.name.clone());
-            if matches!(entry.stat.kind, ConfigEntryKind::File)
-                && entry.name.to_ascii_lowercase().ends_with(".ysm")
-            {
-                out.push((entry.name, entry.stat.modified_millis));
-            }
-        }
-        if out.len() >= 1024 {
-            break;
-        }
-    }
-    out
-}
-
 fn load_selection(host: &dyn ClientHost) -> (Option<String>, usize, Vec<String>) {
     let Some(path) = data_path(SELECTION_FILE) else {
         return (None, 0, Vec::new());
@@ -287,7 +255,13 @@ fn load_selection(host: &dyn ClientHost) -> (Option<String>, usize, Vec<String>)
     let model = value
         .get("model")
         .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
+        .map(|id| {
+            if id.contains('/') {
+                id.to_owned()
+            } else {
+                format!("local/{id}")
+            }
+        });
     let texture = value
         .get("texture")
         .and_then(serde_json::Value::as_u64)
@@ -328,7 +302,7 @@ fn queue_files(state: &mut State, files: Vec<(String, u64)>) {
         }
         state.seen.insert(name.clone(), modified);
         if previous.is_some() {
-            state.models.retain(|model| model.id != model_id_of(&name));
+            state.models.retain(|model| model.id != sources::model_id_of(&name));
         }
         state.pending.push_back(name);
     }
@@ -474,7 +448,12 @@ fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
 // ---------------------------------------------------------------------------
 
 fn start_import(host: &dyn ClientHost) {
-    let extensions = vec!["ysm".to_owned()];
+    let extensions = vec![
+        "ysm".to_owned(),
+        "mxc".to_owned(),
+        "zip".to_owned(),
+        "7z".to_owned(),
+    ];
     if host.pick_data_files(MOD, &extensions) {
         with_state(|state| {
             state.import_poll = IMPORT_POLL_TICKS;
@@ -831,18 +810,16 @@ impl Hooks for Ysm {
                 state.selected = selected;
                 state.texture_index = texture;
                 state.stars = stars;
-                let files = scan_ysm_files(&*host);
+                let files = sources::scan(&*host);
                 queue_files(state, files);
             }
             // One pending `.ysm` a tick keeps each call inside the wasm budget.
             state.pending.pop_front()
         });
         if let Some(name) = job {
-            let id = model_id_of(&name);
-            let outcome = data_path(&name)
-                .ok_or_else(|| "invalid file name".to_owned())
-                .and_then(|path| host.data_files().read(&path).map_err(|_| "read failed".to_owned()))
-                .and_then(|bytes| model::load_ysm(&id, &bytes));
+            let id = sources::model_id_of(&name);
+            let outcome = sources::read(&*host, &name)
+                .and_then(|bytes| sources::load(&*host, &name, &bytes));
             with_state(|state| match outcome {
                 Ok(entry) => {
                     log::info!(
@@ -872,7 +849,7 @@ impl Hooks for Ysm {
                         state.import_poll = 0;
                         state.import_status = Some(format!("imported {copied} file(s)"));
                         if copied > 0 {
-                            let files = scan_ysm_files(&*host);
+                            let files = sources::scan(&*host);
                             queue_files(state, files);
                         }
                     }
