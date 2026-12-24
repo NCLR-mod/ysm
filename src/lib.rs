@@ -17,6 +17,7 @@ mod molang;
 mod ysgp2;
 mod render;
 mod semaweave;
+mod sevenz;
 mod preview;
 mod sources;
 
