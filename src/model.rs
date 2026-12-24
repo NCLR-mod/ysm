@@ -17,6 +17,58 @@ pub struct ModelEntry {
     pub geo: Model,
     pub anims: AnimFile,
     pub textures: Vec<Texture>,
+    pub controllers: crate::controller::ControllerFile,
+    pub physics: crate::physics::PhysicsBank,
+}
+
+/// Extracts animation controllers, spring physics and manifest metadata from
+/// the model's loose file set (shared by V3/V4 containers, archives and folders).
+pub fn attach_extras(
+    files: &[(String, Vec<u8>)],
+    geo: &mut Model,
+    controllers: &mut crate::controller::ControllerFile,
+    physics: &mut crate::physics::PhysicsBank,
+) {
+    for (name, bytes) in files {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("controller") && lower.ends_with(".json") {
+            if let Ok(text) = std::str::from_utf8(bytes)
+                && let Ok(file) = crate::controller::ControllerFile::parse(text)
+            {
+                controllers.controllers.extend(file.controllers);
+            }
+        } else if lower.ends_with("physics.json") {
+            if let Ok(text) = std::str::from_utf8(bytes)
+                && let Ok(bank) = crate::physics::PhysicsBank::parse(text)
+            {
+                *physics = bank;
+            }
+        } else if base_name(&lower) == "ysm.json" {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                let meta = value.get("metadata");
+                if let Some(name) = meta.and_then(|m| m.get("name")).and_then(serde_json::Value::as_str)
+                    && !name.is_empty()
+                {
+                    geo.name = name.to_owned();
+                }
+                if let Some(tips) = meta.and_then(|m| m.get("tips")).and_then(serde_json::Value::as_str) {
+                    geo.tips = tips.to_owned();
+                }
+                if let Some(authors) = meta.and_then(|m| m.get("authors")).and_then(serde_json::Value::as_array) {
+                    let names: Vec<&str> = authors
+                        .iter()
+                        .filter_map(|a| a.get("name").and_then(serde_json::Value::as_str))
+                        .collect();
+                    if !names.is_empty() { geo.authors = names.join(", "); }
+                }
+                if let Some(physics_value) = value.pointer("/properties/physics") {
+                    if let Ok(bank) = crate::physics::PhysicsBank::parse(&physics_value.to_string()) {
+                        *physics = bank;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn base_name(path: &str) -> String {
@@ -218,6 +270,9 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
         if geo.authors.is_empty() {
             geo.authors = content.meta.authors.clone();
         }
+        let mut controllers = crate::controller::ControllerFile::default();
+        let mut physics = crate::physics::PhysicsBank::default();
+        attach_extras(&container.files, &mut geo, &mut controllers, &mut physics);
         let display = if geo.name.is_empty() {
             id.to_owned()
         } else {
@@ -229,6 +284,8 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
             geo,
             anims,
             textures,
+            controllers: crate::controller::ControllerFile::default(),
+            physics: crate::physics::PhysicsBank::default(),
         });
     }
     if container.version == 4 {
@@ -245,6 +302,9 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
         }
         textures.retain(|texture| texture.rgba.is_some());
         textures.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut controllers = crate::controller::ControllerFile::default();
+        let mut physics = crate::physics::PhysicsBank::default();
+        attach_extras(&container.files, &mut geo, &mut controllers, &mut physics);
         let display = if geo.name.is_empty() {
             id.to_owned()
         } else {
@@ -256,6 +316,8 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
             geo,
             anims,
             textures,
+            controllers: crate::controller::ControllerFile::default(),
+            physics: crate::physics::PhysicsBank::default(),
         });
     }
     return load_files(id, container.files);
@@ -268,18 +330,18 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
     let mut main_json: Option<Vec<u8>> = None;
     let mut anim_json: Option<Vec<u8>> = None;
     let mut textures = Vec::new();
-    for (name, bytes) in files {
+    for (name, bytes) in &files {
         let lower = name.to_ascii_lowercase();
         let base = base_name(&lower);
         if base == "main.json" {
-            main_json = Some(bytes);
+            main_json = Some(bytes.clone());
         } else if base == "main.animation.json" {
-            anim_json = Some(bytes);
+            anim_json = Some(bytes.clone());
         } else if lower.ends_with(".png") {
-            match png_size(&bytes) {
+            match png_size(bytes) {
                 Ok((width, height)) => textures.push(Texture {
                     name: base,
-                    png: bytes,
+                    png: bytes.clone(),
                     width,
                     height,
                     rgba: None,
@@ -289,7 +351,7 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
         }
     }
     let main_json = main_json.ok_or("container has no main.json")?;
-    let geo = geo::parse(&String::from_utf8_lossy(&main_json))?;
+    let mut geo = geo::parse(&String::from_utf8_lossy(&main_json))?;
     let anims = match anim_json {
         Some(bytes) => match anim::parse(&String::from_utf8_lossy(&bytes)) {
             Ok(anims) => anims,
@@ -300,6 +362,9 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
         },
         None => AnimFile::default(),
     };
+    let mut controllers = crate::controller::ControllerFile::default();
+    let mut physics = crate::physics::PhysicsBank::default();
+    attach_extras(&files, &mut geo, &mut controllers, &mut physics);
     textures.sort_by(|a, b| a.name.cmp(&b.name));
     let display = if geo.name.is_empty() {
         id.to_owned()
@@ -312,5 +377,7 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
         geo,
         anims,
         textures,
+        controllers: crate::controller::ControllerFile::default(),
+        physics: crate::physics::PhysicsBank::default(),
     })
 }
