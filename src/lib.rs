@@ -16,6 +16,7 @@ mod model;
 mod molang;
 mod ysgp2;
 mod render;
+mod semaweave;
 mod preview;
 
 use mod_api::{
