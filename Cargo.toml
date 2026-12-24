@@ -16,6 +16,15 @@ png = "0.18"
 image-webp = "0.2"
 base64 = "0.22"
 ruzstd = "0.9"
+zip = { version = "=9.1.3", default-features = false, features = ["deflate"] }
+sevenz-rust = "=0.6.1"
+
+[features]
+default = ["global-dir"]
+# Builds against the append-only global model directory API (NCLR PR #91).
+# Without it the mod only uses the instance data_files() root and stays
+# compatible with engines that do not expose that API yet.
+global-dir = []
 
 [package.metadata.horizon]
 sdk = "2da1c007d805b4090fc10812762944a3d1a59667"
