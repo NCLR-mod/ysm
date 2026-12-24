@@ -545,6 +545,7 @@ fn quads_from_cube(cube: &RawCubeLegacy) -> Vec<Quad> {
 enum Expr {
     Num(f32),
     Source(String),
+    Bytecode(crate::semaweave::Program),
 }
 
 struct RawKeyFrame {
@@ -569,19 +570,31 @@ fn parse_expression(data: &[u8]) -> Result<Expr, String> {
                     f32::from_le_bytes(payload.try_into().map_err(|_| "bad float")?),
                 ))
             }
-            // program: format(1), bytecode(2) | source(3)
+            // EncodedProgram: format(1) = 1, payload(2) = Semaweave V1, source(3) = legacy Molang text
             2 => {
                 let mut source = None;
+                let mut bytecode = None;
+                let mut format = 0u64;
                 let mut program_fields = Fields::new(payload);
                 while let Some(Ok((pf, _pw, pp))) = program_fields.next() {
-                    if pf == 3 {
-                        source = Some(String::from_utf8(pp.to_vec()).map_err(|_| "program source is not UTF-8".to_string())?);
+                    match pf {
+                        1 => format = varint_u64(pp)?,
+                        2 => bytecode = Some(pp),
+                        3 => source = Some(String::from_utf8(pp.to_vec()).map_err(|_| "program source is not UTF-8".to_string())?),
+                        _ => {}
                     }
                 }
                 if let Some(source) = source {
                     return Ok(Expr::Source(source));
                 }
-                return Err("animation program carries bytecode without a source form".into());
+                if let Some(bytes) = bytecode {
+                    if format != 1 {
+                        return Err(format!("unsupported Semaweave program format {format}"));
+                    }
+                    let program = crate::semaweave::decode(bytes)?;
+                    return Ok(Expr::Bytecode(program));
+                }
+                return Err("animation program has neither source nor bytecode".into());
             }
             _ => {}
         }
@@ -680,6 +693,7 @@ fn channel_from(frames: &[RawKeyFrame]) -> Channel {
                 Some(Expr::Source(text)) => molang::parse(text)
                     .map(ValueSource::Expr)
                     .unwrap_or(ValueSource::Const(0.0)),
+                Some(Expr::Bytecode(program)) => ValueSource::Bytecode(program.clone()),
                 None => ValueSource::Const(0.0),
             }
         }
