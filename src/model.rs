@@ -1,0 +1,312 @@
+//! Loading `.ysm` containers into renderable models and their texture files.
+use crate::anim::{self, AnimFile};
+use crate::crypto;
+use crate::geo::{self, Model};
+
+pub struct Texture {
+    pub name: String,
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Option<Vec<u8>>,
+}
+
+pub struct ModelEntry {
+    pub id: String,
+    pub display: String,
+    pub geo: Model,
+    pub anims: AnimFile,
+    pub textures: Vec<Texture>,
+}
+
+fn base_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_owned()
+}
+
+fn png_size(png: &[u8]) -> Result<(u32, u32), String> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(png));
+    let reader = decoder.read_info().map_err(|e| format!("png: {e}"))?;
+    Ok((reader.info().width, reader.info().height))
+}
+
+/// Decodes a PNG to RGBA8 pixels, row by row from the top left.
+pub fn decode_png(png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|e| format!("png: {e}"))?;
+    let size = reader
+        .output_buffer_size()
+        .ok_or("png output is too large")?;
+    let mut buf = vec![0u8; size];
+    let info = reader.next_frame(&mut buf).map_err(|e| format!("png: {e}"))?;
+    let (width, height) = (info.width, info.height);
+    let data = &buf[..info.buffer_size()];
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    match info.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(data),
+        png::ColorType::Rgb => {
+            for pixel in data.chunks_exact(3) {
+                rgba.extend_from_slice(pixel);
+                rgba.push(255);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in data {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for pixel in data.chunks_exact(2) {
+                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+            }
+        }
+        _ => return Err("unsupported PNG colour type".into()),
+    }
+    Ok((width, height, rgba))
+}
+
+/// A horizontally flipped copy of RGBA pixels.
+pub fn flip_horizontal(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut out = vec![0u8; rgba.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let src = (y * w + x) * 4;
+            let dst = (y * w + (w - 1 - x)) * 4;
+            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+    }
+    out
+}
+
+/// Makes `text` usable in an `Identifier` path (`[a-z0-9_.-/]`).
+pub fn sanitize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || matches!(lower, '_' | '-' | '.') {
+            out.push(lower);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push('x');
+    }
+    out
+}
+
+/// The dynamic texture id of model `model_id`'s texture `texture_name`.
+pub fn sprite_id(model_id: &str, texture_name: &str) -> String {
+    let stem = texture_name
+        .strip_suffix(".png")
+        .or_else(|| texture_name.strip_suffix(".PNG"))
+        .unwrap_or(texture_name);
+    format!(
+        "ysm:model/{}/{}",
+        sanitize(model_id),
+        sanitize(stem)
+    )
+}
+
+/// Decodes an embedded image (PNG or WebP) to RGBA8 pixels, row by row from the top left.
+pub fn decode_image(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.starts_with(b"RIFF") && bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
+        let mut decoder =
+            image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| format!("webp: {e}"))?;
+        let (width, height) = decoder.dimensions();
+        let size = decoder
+            .output_buffer_size()
+            .ok_or("webp output is too large")?;
+        let mut buf = vec![0u8; size];
+        decoder.read_image(&mut buf).map_err(|e| format!("webp: {e}"))?;
+        let rgba = if size == (width as usize) * (height as usize) * 4 {
+            buf
+        } else {
+            // RGB output: expand to RGBA.
+            buf.chunks_exact(3)
+                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+                .collect()
+        };
+        return Ok((width, height, rgba));
+    }
+    decode_png(bytes)
+}
+
+/// Decrypts a `.ysm` file and builds a model entry from its `main.json`, `main.animation.json`
+/// and `*.png` textures. `arm.json`/`arm.animation.json` are kept as files but not rendered yet.
+pub fn load_ysm(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
+    load_ysm_inner(id, data).map_err(|error| corruption_hint(data, error))
+}
+
+/// Counts UTF-8 U+FFFD replacement-character sequences (`EF BF BD`). Files
+/// round-tripped through a text-mode transfer (FTP ASCII mode, chat clients,
+/// some web upload forms) have every invalid byte replaced with them — often
+/// millions — while intact binary containers almost never contain one.
+fn replacement_count(data: &[u8]) -> usize {
+    data.windows(3).filter(|w| *w == [0xEF, 0xBF, 0xBD]).count()
+}
+
+/// Appends a friendly note to parse errors when the file looks like it was
+/// mangled by a text-mode transfer.
+fn corruption_hint(data: &[u8], error: String) -> String {
+    let count = replacement_count(data);
+    if count >= 4 {
+        format!(
+            "{error} — the file contains {count} U+FFFD replacement characters and was likely corrupted by a text-mode transfer; re-download it as binary"
+        )
+    } else {
+        error
+    }
+}
+
+fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
+    let container = crypto::read(data)?;
+    if container.version == 3 {
+        let plain = container
+            .files
+            .first()
+            .map(|(_, bytes)| bytes.as_slice())
+            .unwrap_or(&[]);
+        let content = crate::binary::parse(plain)?;
+        let mut textures = content.textures;
+        let mut geo = None;
+        for (name, model) in content.models {
+            if name == "main" {
+                geo = Some(model);
+            }
+        }
+        let mut geo = geo.ok_or("V3 container has no main model")?;
+        let anims = content
+            .anims
+            .into_iter()
+            .find(|(name, _)| name == "main")
+            .map(|(_, file)| file)
+            .unwrap_or_default();
+        for texture in &mut textures {
+            if texture.rgba.is_some() {
+                continue; // raw RGBA parsed straight from the container
+            }
+            match decode_image(&texture.png) {
+                Ok((w, h, rgba)) => {
+                    texture.width = w;
+                    texture.height = h;
+                    texture.rgba = Some(rgba);
+                }
+                Err(error) => log::warn!("ysm: texture {} in {id}: {error}", texture.name),
+            }
+        }
+        textures.retain(|texture| texture.rgba.is_some());
+        textures.sort_by(|a, b| a.name.cmp(&b.name));
+        geo.width_scale = if content.meta.width_scale > 0.0 {
+            content.meta.width_scale
+        } else {
+            geo.width_scale
+        };
+        geo.height_scale = if content.meta.height_scale > 0.0 {
+            content.meta.height_scale
+        } else {
+            geo.height_scale
+        };
+        if geo.name.is_empty() {
+            geo.name = content.meta.name.clone();
+        }
+        if geo.tips.is_empty() {
+            geo.tips = content.meta.tips.clone();
+        }
+        if geo.authors.is_empty() {
+            geo.authors = content.meta.authors.clone();
+        }
+        let display = if geo.name.is_empty() {
+            id.to_owned()
+        } else {
+            geo.name.clone()
+        };
+        return Ok(ModelEntry {
+            id: id.to_owned(),
+            display,
+            geo,
+            anims,
+            textures,
+        });
+    }
+    if container.version == 4 {
+        let (mut geo, anims, mut textures) = crate::ysgp2::convert(&container.files)?;
+        for texture in &mut textures {
+            match decode_image(&texture.png) {
+                Ok((w, h, rgba)) => {
+                    texture.width = w;
+                    texture.height = h;
+                    texture.rgba = Some(rgba);
+                }
+                Err(error) => log::warn!("ysm: texture {} in {id}: {error}", texture.name),
+            }
+        }
+        textures.retain(|texture| texture.rgba.is_some());
+        textures.sort_by(|a, b| a.name.cmp(&b.name));
+        let display = if geo.name.is_empty() {
+            id.to_owned()
+        } else {
+            geo.name.clone()
+        };
+        return Ok(ModelEntry {
+            id: id.to_owned(),
+            display,
+            geo,
+            anims,
+            textures,
+        });
+    }
+    let mut main_json: Option<Vec<u8>> = None;
+    let mut anim_json: Option<Vec<u8>> = None;
+    let mut textures = Vec::new();
+    for (name, bytes) in container.files {
+        let lower = name.to_ascii_lowercase();
+        let base = base_name(&lower);
+        if base == "main.json" {
+            main_json = Some(bytes);
+        } else if base == "main.animation.json" {
+            anim_json = Some(bytes);
+        } else if lower.ends_with(".png") {
+            match png_size(&bytes) {
+                Ok((width, height)) => textures.push(Texture {
+                    name: base,
+                    png: bytes,
+                    width,
+                    height,
+                    rgba: None,
+                }),
+                Err(error) => log::warn!("ysm: texture {name} in {id}: {error}"),
+            }
+        }
+    }
+    let anims_raw = anim_json
+        .as_ref()
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+    let main_json = main_json.ok_or("container has no main.json")?;
+    let geo = geo::parse(&String::from_utf8_lossy(&main_json))?;
+    let anims = match anim_json {
+        Some(bytes) => match anim::parse(&String::from_utf8_lossy(&bytes)) {
+            Ok(anims) => anims,
+            Err(error) => {
+                log::warn!("ysm: animations of {id}: {error}");
+                AnimFile::default()
+            }
+        },
+        None => AnimFile::default(),
+    };
+    textures.sort_by(|a, b| a.name.cmp(&b.name));
+    let display = if geo.name.is_empty() {
+        id.to_owned()
+    } else {
+        geo.name.clone()
+    };
+    Ok(ModelEntry {
+        id: id.to_owned(),
+        display,
+        geo,
+        anims,
+        textures,
+    })
+}

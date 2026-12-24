@@ -1,0 +1,342 @@
+//! YSM animation files (Bedrock animation JSON) as `geckolib3` reads them: keyframes in
+//! seconds, sampled in ticks with linear/step easing and Molang values.
+use crate::molang::{self, Program, Vars};
+use serde_json::Value;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopKind {
+    Loop,
+    PlayOnce,
+    Hold,
+}
+
+#[derive(Clone, Debug)]
+pub enum ValueSource {
+    Const(f64),
+    Expr(Program),
+}
+
+impl ValueSource {
+    fn eval(&self, vars: &mut Vars<'_>) -> f64 {
+        match self {
+            Self::Const(value) => *value,
+            Self::Expr(program) => program.eval(vars),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Easing {
+    Linear,
+    Step,
+}
+
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub length: f64,
+    pub easing: Easing,
+    pub easing_args: Vec<f64>,
+    pub start: [ValueSource; 3],
+    pub end: [ValueSource; 3],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Channel {
+    pub frames: Vec<Frame>,
+    pub total: f64,
+}
+
+impl Channel {
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Samples the channel at `tick`; rotations are converted from degrees to radians with
+    /// YSM's sign convention (`-x, -y, z`).
+    pub fn sample(&self, tick: f64, rotation: bool, vars: &mut Vars<'_>) -> [f32; 3] {
+        if self.frames.is_empty() {
+            return [0.0; 3];
+        }
+        let mut cursor = 0.0;
+        let mut chosen = self.frames.len() - 1;
+        let mut local = 0.0;
+        for (index, frame) in self.frames.iter().enumerate() {
+            let next = cursor + frame.length;
+            if next > tick {
+                chosen = index;
+                local = tick - cursor;
+                break;
+            }
+            cursor = next;
+            local = frame.length;
+        }
+        let frame = &self.frames[chosen];
+        let progress = if local >= frame.length || frame.length <= 0.0 {
+            1.0
+        } else {
+            let t = local / frame.length;
+            match frame.easing {
+                Easing::Linear => t,
+                Easing::Step => {
+                    let steps = frame
+                        .easing_args
+                        .first()
+                        .copied()
+                        .unwrap_or(2.0)
+                        .max(1.0);
+                    ((t * steps).floor() / steps).clamp(0.0, 1.0)
+                }
+            }
+        };
+        let mut out = [0.0f32; 3];
+        for axis in 0..3 {
+            let start = frame.start[axis].eval(vars);
+            let end = frame.end[axis].eval(vars);
+            let value = if progress >= 1.0 {
+                end
+            } else {
+                start + (end - start) * progress
+            };
+            out[axis] = if rotation {
+                let degrees = value;
+                let radians = degrees.to_radians();
+                match axis {
+                    0 | 1 => -radians,
+                    _ => radians,
+                }
+            } else {
+                value
+            } as f32;
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BoneAnim {
+    pub bone: String,
+    pub rotation: Channel,
+    pub position: Channel,
+    pub scale: Channel,
+}
+
+#[derive(Clone, Debug)]
+pub struct Animation {
+    pub name: String,
+    pub length: f64,
+    pub looping: bool,
+    pub hold: bool,
+    pub bones: Vec<BoneAnim>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AnimFile {
+    pub animations: HashMap<String, Animation>,
+}
+
+impl AnimFile {
+    pub fn get(&self, name: &str) -> Option<&Animation> {
+        self.animations.get(name)
+    }
+}
+
+fn parse_loop(value: Option<&Value>) -> LoopKind {
+    let Some(value) = value else {
+        return LoopKind::PlayOnce;
+    };
+    if let Some(flag) = value.as_bool() {
+        return if flag {
+            LoopKind::Loop
+        } else {
+            LoopKind::PlayOnce
+        };
+    }
+    if let Some(text) = value.as_str() {
+        match text.to_ascii_lowercase().as_str() {
+            "true" => return LoopKind::Loop,
+            "false" => return LoopKind::PlayOnce,
+            "hold_on_last_frame" => return LoopKind::Hold,
+            "loop" => return LoopKind::Loop,
+            _ => {}
+        }
+    }
+    LoopKind::PlayOnce
+}
+
+fn parse_value(element: &Value) -> ValueSource {
+    match element {
+        Value::Number(number) => ValueSource::Const(number.as_f64().unwrap_or(0.0)),
+        Value::String(text) => {
+            if let Ok(value) = text.trim().parse::<f64>() {
+                ValueSource::Const(value)
+            } else {
+                match molang::parse(text) {
+                    Ok(program) => ValueSource::Expr(program),
+                    Err(_) => ValueSource::Const(0.0),
+                }
+            }
+        }
+        _ => ValueSource::Const(0.0),
+    }
+}
+
+fn vector(value: &Value) -> Option<[ValueSource; 3]> {
+    let array = if let Some(items) = value.as_array() {
+        items
+    } else if let Some(items) = value.get("vector").and_then(Value::as_array) {
+        items
+    } else {
+        return None;
+    };
+    Some([
+        parse_value(array.first().unwrap_or(&Value::Null)),
+        parse_value(array.get(1).unwrap_or(&Value::Null)),
+        parse_value(array.get(2).unwrap_or(&Value::Null)),
+    ])
+}
+
+/// The keyframe object of one bone channel (`rotation`/`position`/`scale`): time (seconds)
+/// strings in order, with optional `post`, `easing` and `easingArgs`.
+fn parse_channel(holder: &Value, key: &str) -> Channel {
+    let Some(raw) = holder.get(key) else {
+        return Channel::default();
+    };
+    if raw.is_null() {
+        return Channel::default();
+    }
+    let mut entries: Vec<(f64, &Value)> = Vec::new();
+    if let Some(array) = raw.as_array() {
+        // A single value at time 0.
+        entries.push((0.0, raw));
+        let _ = array;
+    } else if raw.is_object() {
+        if let Some(object) = raw.as_object() {
+            for (time_key, value) in object {
+                if time_key == "easing" || time_key == "easingArgs" {
+                    continue;
+                }
+                let Ok(time) = time_key.parse::<f64>() else {
+                    continue;
+                };
+                entries.push((time, value));
+            }
+        }
+    } else if let Some(number) = raw.as_f64() {
+        // A bare number: all three axes at time 0.
+        entries.push((0.0, raw));
+        let _ = number;
+    } else if let Some(text) = raw.as_str() {
+        entries.push((0.0, raw));
+        let _ = text;
+    }
+    entries.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    if entries.is_empty() {
+        return Channel::default();
+    }
+    let mut frames = Vec::new();
+    let mut previous_time = 0.0;
+    let mut previous: Option<[ValueSource; 3]> = None;
+    for (time, raw_value) in entries {
+        let (value_element, easing, easing_args) = if raw_value.is_object() {
+            let post = raw_value.get("post").unwrap_or(raw_value);
+            let easing = match raw_value.get("easing").and_then(Value::as_str) {
+                Some("step") => Easing::Step,
+                _ => Easing::Linear,
+            };
+            let args = raw_value
+                .get("easingArgs")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(Value::as_f64).collect())
+                .unwrap_or_default();
+            (post, easing, args)
+        } else {
+            (raw_value, Easing::Linear, Vec::new())
+        };
+        let Some(current) = vector(value_element) else {
+            continue;
+        };
+        let length = ((time - previous_time) * 20.0).max(0.0);
+        previous_time = time;
+        let start = match &previous {
+            Some(prev) => [prev[0].clone(), prev[1].clone(), prev[2].clone()],
+            None => [current[0].clone(), current[1].clone(), current[2].clone()],
+        };
+        frames.push(Frame {
+            length,
+            easing,
+            easing_args,
+            start,
+            end: current.clone(),
+        });
+        previous = Some(current);
+    }
+    let total: f64 = frames.iter().map(|frame| frame.length).sum();
+    Channel { frames, total }
+}
+
+fn parse_bones(holder: &Value) -> Vec<BoneAnim> {
+    let Some(bones) = holder.get("bones").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (name, bone) in bones {
+        if !bone.is_object() {
+            continue;
+        }
+        out.push(BoneAnim {
+            bone: name.clone(),
+            rotation: parse_channel(bone, "rotation"),
+            position: parse_channel(bone, "position"),
+            scale: parse_channel(bone, "scale"),
+        });
+    }
+    out
+}
+
+/// Parses an animation JSON (`main.animation.json`).
+pub fn parse(json: &str) -> Result<AnimFile, String> {
+    let root: Value = serde_json::from_str(&crate::geo::strip_json_comments(json))
+        .map_err(|e| format!("animation JSON: {e}"))?;
+    let Some(animations) = root.get("animations").and_then(Value::as_object) else {
+        return Ok(AnimFile::default());
+    };
+    let mut file = AnimFile::default();
+    for (name, holder) in animations {
+        if !holder.is_object() {
+            continue;
+        }
+        let bones = parse_bones(holder);
+        let declared = holder
+            .get("animation_length")
+            .and_then(Value::as_f64)
+            .map(|seconds| seconds * 20.0);
+        let length = match declared {
+            Some(value) => value,
+            None => {
+                let longest = bones
+                    .iter()
+                    .map(|bone| {
+                        bone.rotation
+                            .total
+                            .max(bone.position.total)
+                            .max(bone.scale.total)
+                    })
+                    .fold(0.0f64, f64::max);
+                if longest <= 0.0 { 1.0e9 } else { longest }
+            }
+        };
+        let loop_kind = parse_loop(holder.get("loop"));
+        file.animations.insert(
+            name.clone(),
+            Animation {
+                name: name.clone(),
+                length,
+                looping: loop_kind == LoopKind::Loop,
+                hold: loop_kind == LoopKind::Hold,
+                bones,
+            },
+        );
+    }
+    Ok(file)
+}

@@ -1,0 +1,1481 @@
+//! Yes Steve Model for Horizon: a port of the legacy YSM player-model mod.
+//!
+//! It loads `.ysm` models (legacy YSGP V1/V2 containers) from the mod's `data_files()` root
+//! (`horizon-mod-data/ysm/`), decrypts them, decodes their textures into dynamic textures and
+//! draws the model in place of the vanilla player in `render_player_pre`. The in-game screen
+//! (`Y`) lists the loaded models, lets the player select one or cycle its texture, and has an
+//! "Import .ysm" button that asks the launcher for its native file picker
+//! (`ClientHost::pick_data_files`).
+mod anim;
+mod binary;
+mod city;
+mod crypto;
+mod geo;
+mod math;
+mod model;
+mod molang;
+mod ysgp2;
+mod render;
+mod preview;
+
+use mod_api::{
+    ClientHost, ClientTickPreEvent, ConfigEntryKind, ConfigPath, DataFileImport,
+    DynamicTextureError, Flow, GuiEntity, GuiEntityLook, GuiEntityView, Hooks, Identifier,
+    KeyRegistration, Registrar, RegistrationContext, RenderPlayerPreEvent,
+    ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
+    ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
+    ScreenRenderPostEvent, SettingSpec, Text,
+};
+use mod_api::client::widgets::{Button, Outcome, TextField, Widgets, WidgetId};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// This mod's id (its namespace, data folder and key registrations).
+const MOD: &str = "ysm";
+/// The key that opens the model picker.
+const KEY_MENU: &str = "menu";
+/// The saved selection in the mod's data folder.
+const SELECTION_FILE: &str = "selection.json";
+/// A dynamic texture may be at most this wide (the atlas half's cap).
+const MAX_TEXTURE_SIDE: u32 = 2048;
+/// How many ticks to poll for the native picker's outcome after asking for it.
+const IMPORT_POLL_TICKS: u32 = 600;
+
+static CLOSE_REQUIRED: AtomicBool = AtomicBool::new(false);
+/// The last millis a tick heartbeat was logged at.
+static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
+fn state_heartbeat() -> &'static AtomicU64 {
+    &HEARTBEAT
+}
+
+struct ActiveTextures {
+    model: String,
+    texture: usize,
+    sprite: String,
+    mirror: Option<String>,
+}
+
+struct State {
+    loaded: bool,
+    models: Vec<model::ModelEntry>,
+    /// File name -> modified millis last seen.
+    seen: HashMap<String, u64>,
+    pending: VecDeque<String>,
+    selected: Option<String>,
+    texture_index: usize,
+    active: Option<ActiveTextures>,
+    anims: HashMap<u32, render::AnimMemory>,
+    import_poll: u32,
+    import_status: Option<String>,
+    saved_at: u64,
+    dirty: bool,
+    /// Live pose diagnostics for the menu's debug line: (age, walk_speed, on_ground, anim name, tick).
+    pose_debug: Option<(f64, f32, bool, String, f64)>,
+    /// The preview image the GUI atlas holds: (model id, texture index, width, height).
+    preview_uploaded: Option<(String, usize, u32, u32)>,
+    /// Recent pose samples, one every 250 ms of rendered frames: (anim, on_ground, walk_speed).
+    /// The menu summarizes them, so a walk's data survives until the player can look.
+    pose_history: Vec<(String, bool, f32)>,
+    /// The last `host.millis()` a pose line was logged at.
+    last_pose_log: u64,
+    /// The model-picker screen state (`PlayerModelScreen`).
+    page: usize,
+    star_only: bool,
+    stars: Vec<String>,
+    widgets: Option<ScreenWidgets>,
+}
+
+/// The screen's widget group plus the ids this screen cares about, rebuilt
+/// when the screen size changes (the widgets hold absolute rects).
+struct ScreenWidgets {
+    group: Widgets,
+    search: WidgetId,
+    prev: WidgetId,
+    next: WidgetId,
+    rect: [f32; 4],
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            models: Vec::new(),
+            seen: HashMap::new(),
+            pending: VecDeque::new(),
+            selected: None,
+            texture_index: 0,
+            active: None,
+            anims: HashMap::new(),
+            import_poll: 0,
+            import_status: None,
+            saved_at: 0,
+            dirty: false,
+            pose_debug: None,
+            preview_uploaded: None,
+            pose_history: Vec::new(),
+            last_pose_log: 0,
+            page: 0,
+            star_only: false,
+            stars: Vec::new(),
+            widgets: None,
+        }
+    }
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let mut guard = STATE.lock().unwrap_or_else(|error| error.into_inner());
+    let state = guard.get_or_insert_with(State::default);
+    f(state)
+}
+
+/// The menu preview's dynamic texture id and pixel size.
+const PREVIEW_ID: &str = "ysm:preview/selected";
+const PREVIEW_W: u32 = 128;
+const PREVIEW_H: u32 = 160;
+
+/// (Re)rasters the selected model into the GUI atlas for the menu's preview.
+/// Called from the tick while the menu is open; the raster runs once per
+/// selection change, never per frame.
+fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
+    // What the preview should show right now.
+    let wanted = with_state(|state| {
+        let Some(model_id) = state.selected.clone() else {
+            return None;
+        };
+        let Some(index) = state.models.iter().position(|model| model.id == model_id) else {
+            return None;
+        };
+        let textures = &state.models[index].textures;
+        if textures.is_empty() {
+            return None;
+        }
+        let texture_index = state.texture_index.min(textures.len() - 1);
+        if state.active.is_none() {
+            return None;
+        }
+        Some((model_id, texture_index))
+    });
+    let Some((model_id, texture_index)) = wanted else {
+        if with_state(|state| state.preview_uploaded.take().is_some()) {
+            if let Ok(identifier) = Identifier::parse(PREVIEW_ID) {
+                let _ = host.free_dynamic_texture(&identifier);
+            }
+        }
+        return;
+    };
+
+    // Unchanged selection: nothing to do.
+    let already = with_state(|state| {
+        state
+            .preview_uploaded
+            .as_ref()
+            .is_some_and(|(id, texture, ..)| id == &model_id && *texture == texture_index)
+    });
+    if already {
+        return;
+    }
+
+    // Raster under the lock (pure CPU on the model's own data), then hand the
+    // pixels to the host with the lock released.
+    let (pixels, width, height) = with_state(|state| {
+        let index = state
+            .models
+            .iter()
+            .position(|model| model.id == model_id)
+            .unwrap();
+        let textures = &state.models[index].textures;
+        let texture_index = state.texture_index.min(textures.len() - 1);
+        let texture = &textures[texture_index];
+        let rgba = texture
+            .rgba
+            .as_ref()
+            .map(|rgba| (rgba.as_slice(), texture.width, texture.height));
+        (
+            preview::render(&state.models[index].geo, rgba, PREVIEW_W, PREVIEW_H),
+            PREVIEW_W,
+            PREVIEW_H,
+        )
+    });
+    let identifier = match Identifier::parse(PREVIEW_ID) {
+        Ok(identifier) => identifier,
+        Err(_) => return,
+    };
+    let created = if with_state(|state| {
+        state
+            .preview_uploaded
+            .as_ref()
+            .is_some_and(|(id, ..)| *id == model_id)
+    }) {
+        host.update_dynamic_texture(&identifier, width, height, &pixels)
+    } else {
+        if let Ok(existing) = Identifier::parse(PREVIEW_ID) {
+            // A stale image from another selection lingers only when the free
+            // above raced; recreate over it.
+            let _ = host.free_dynamic_texture(&existing);
+        }
+        host.create_dynamic_texture(&identifier, width, height, &pixels)
+    };
+    match created {
+        Ok(()) => {
+            with_state(|state| {
+                state.preview_uploaded = Some((model_id, texture_index, width, height));
+            });
+        }
+        Err(error) => log::warn!("ysm: preview upload failed: {error}"),
+    }
+}
+
+fn enabled(host: &dyn ClientHost) -> bool {
+    host.setting_bool("enabled").unwrap_or(true)
+}
+
+// ---------------------------------------------------------------------------
+// Files and selection
+// ---------------------------------------------------------------------------
+
+fn data_path(name: &str) -> Option<ConfigPath> {
+    ConfigPath::new(name).ok()
+}
+
+/// Lists `.ysm` files in the mod's data folder.
+fn scan_ysm_files(host: &dyn ClientHost) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = match host
+            .data_files()
+            .list(&ConfigPath::root(), after.as_deref(), 256)
+        {
+            Ok(page) => page,
+            Err(error) => {
+                log::warn!("ysm: cannot list data files: {error:?}");
+                break;
+            }
+        };
+        if page.is_empty() {
+            break;
+        }
+        for entry in page {
+            after = Some(entry.name.clone());
+            if matches!(entry.stat.kind, ConfigEntryKind::File)
+                && entry.name.to_ascii_lowercase().ends_with(".ysm")
+            {
+                out.push((entry.name, entry.stat.modified_millis));
+            }
+        }
+        if out.len() >= 1024 {
+            break;
+        }
+    }
+    out
+}
+
+fn load_selection(host: &dyn ClientHost) -> (Option<String>, usize, Vec<String>) {
+    let Some(path) = data_path(SELECTION_FILE) else {
+        return (None, 0, Vec::new());
+    };
+    let Ok(bytes) = host.data_files().read(&path) else {
+        return (None, 0, Vec::new());
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return (None, 0, Vec::new());
+    };
+    let model = value
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let texture = value
+        .get("texture")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    let stars = value
+        .get("stars")
+        .and_then(serde_json::Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    (model, texture, stars)
+}
+
+fn save_selection(host: &dyn ClientHost, state: &State) {
+    let Some(path) = data_path(SELECTION_FILE) else {
+        return;
+    };
+    let value = serde_json::json!({
+        "model": state.selected,
+        "texture": state.texture_index,
+        "stars": state.stars,
+    });
+    if let Err(error) = host.data_files().write(&path, value.to_string().as_bytes()) {
+        log::warn!("ysm: cannot save selection: {error:?}");
+    }
+}
+
+/// Queues `.ysm` files not seen yet (or changed since) for parsing.
+fn queue_files(state: &mut State, files: Vec<(String, u64)>) {
+    for (name, modified) in files {
+        let previous = state.seen.get(&name).copied();
+        if previous == Some(modified) {
+            continue;
+        }
+        state.seen.insert(name.clone(), modified);
+        if previous.is_some() {
+            state.models.retain(|model| model.id != model_id_of(&name));
+        }
+        state.pending.push_back(name);
+    }
+}
+
+fn model_id_of(file_name: &str) -> String {
+    let lower = file_name.to_ascii_lowercase();
+    lower
+        .strip_suffix(".ysm")
+        .unwrap_or(&lower)
+        .to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic textures
+// ---------------------------------------------------------------------------
+
+fn free_textures(host: &mut dyn ClientHost, active: &ActiveTextures) {
+    if let Ok(id) = Identifier::parse(&active.sprite) {
+        let _ = host.free_dynamic_texture(&id);
+    }
+    if let Some(mirror) = &active.mirror
+        && let Ok(id) = Identifier::parse(mirror)
+    {
+        let _ = host.free_dynamic_texture(&id);
+    }
+}
+
+fn create_texture(
+    host: &mut dyn ClientHost,
+    id: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), DynamicTextureError> {
+    let Ok(identifier) = Identifier::parse(id) else {
+        return Err(DynamicTextureError::NotOwned);
+    };
+    host.create_dynamic_texture(&identifier, width, height, rgba)
+}
+
+/// Makes sure the dynamic textures of the selected model and its chosen texture exist.
+fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
+    let Some(model_id) = state.selected.clone() else {
+        if let Some(active) = state.active.take() {
+            free_textures(host, &active);
+        }
+        return;
+    };
+    let Some(index) = state.models.iter().position(|model| model.id == model_id) else {
+        if let Some(active) = state.active.take() {
+            free_textures(host, &active);
+        }
+        return;
+    };
+    let textures = state.models[index].textures.len();
+    if textures == 0 {
+        if let Some(active) = state.active.take() {
+            free_textures(host, &active);
+        }
+        return;
+    }
+    if state.texture_index >= textures {
+        state.texture_index = 0;
+    }
+    let texture_index = state.texture_index;
+    if let Some(active) = &state.active
+        && active.model == model_id
+        && active.texture == texture_index
+    {
+        return;
+    }
+    if let Some(active) = state.active.take() {
+        free_textures(host, &active);
+    }
+    let (name, width, height, uses_mirror) = {
+        let entry = &state.models[index];
+        let texture = &entry.textures[texture_index];
+        (
+            texture.name.clone(),
+            texture.width,
+            texture.height,
+            entry.geo.uses_mirror,
+        )
+    };
+    if width == 0 || height == 0 || width > MAX_TEXTURE_SIDE || height > MAX_TEXTURE_SIDE {
+        log::warn!(
+            "ysm: texture {name} of {model_id} is {width}x{height}, over the {MAX_TEXTURE_SIDE} cap"
+        );
+        state.import_status = Some(format!("texture {name} is too large"));
+        return;
+    }
+    let decoded = {
+        let entry = &mut state.models[index];
+        let texture = &mut entry.textures[texture_index];
+        if texture.rgba.is_none() {
+            match model::decode_image(&texture.png) {
+                Ok((w, h, rgba)) => {
+                    texture.width = w;
+                    texture.height = h;
+                    texture.rgba = Some(rgba);
+                }
+                Err(error) => {
+                    log::warn!("ysm: decode {name} of {model_id}: {error}");
+                }
+            }
+        }
+        texture
+            .rgba
+            .as_ref()
+            .map(|rgba| (texture.width, texture.height, rgba.clone()))
+    };
+    let Some((width, height, rgba)) = decoded else {
+        return;
+    };
+    let sprite = model::sprite_id(&model_id, &name);
+    match create_texture(host, &sprite, width, height, &rgba) {
+        Ok(()) => {
+            let mut mirror = None;
+            if uses_mirror {
+                let mirror_id = format!("{sprite}_m");
+                let flipped = model::flip_horizontal(width, height, &rgba);
+                if create_texture(host, &mirror_id, width, height, &flipped).is_ok() {
+                    mirror = Some(mirror_id);
+                }
+            }
+            state.active = Some(ActiveTextures {
+                model: model_id,
+                texture: texture_index,
+                sprite,
+                mirror,
+            });
+        }
+        Err(error) => {
+            log::warn!("ysm: cannot create texture {sprite} for {model_id}: {error:?}");
+            state.import_status = Some(format!("texture refused: {error:?}"));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Import
+// ---------------------------------------------------------------------------
+
+fn start_import(host: &dyn ClientHost) {
+    let extensions = vec!["ysm".to_owned()];
+    if host.pick_data_files(MOD, &extensions) {
+        with_state(|state| {
+            state.import_poll = IMPORT_POLL_TICKS;
+            state.import_status = Some("picking".to_owned());
+        });
+    } else {
+        with_state(|state| state.import_status = Some("picker unavailable".to_owned()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Screen layout — Yes Steve Model's `PlayerModelScreen` (420x235)
+// ---------------------------------------------------------------------------
+
+/// The whole picker: a 135-wide left strip, a 3-pixel gap and the main area.
+/// Everything below is the original layout scaled down for phone screens.
+const UI_SCALE: f32 = 0.8;
+const PANEL_W: f32 = 420.0 * UI_SCALE;
+const PANEL_H: f32 = 235.0 * UI_SCALE;
+const CARD_W: f32 = 52.0 * UI_SCALE;
+const CARD_H: f32 = 90.0 * UI_SCALE;
+const CARD_STEP_X: f32 = 55.0 * UI_SCALE;
+const CARD_STEP_Y: f32 = 93.0 * UI_SCALE;
+const CARDS_VISIBLE: usize = 10;
+
+/// YSM's palette: charcoal panels, cream text and accents, dodger-blue
+/// selection and dark card grey (`PlayerModelScreen`/`FlatColorButton`).
+const OVERLAY: u32 = 0xC0_10_10_14;
+const BG: u32 = 0xFF_22_22_22;
+const CARD_BG: u32 = 0xFF_43_42_42;
+const CARD_SELECTED: u32 = 0xFF_1E_90_FF;
+const CREAM: u32 = 0xFF_F3_EF_E0;
+const GRAY: u32 = 0xFF_77_77_77;
+const DEBUG_GRAY: u32 = 0xFF_55_55_55;
+
+/// The icon sheet the screen's flat icons come from (the original mod's
+/// `texture/icon.png`, shipped in the mod's assets).
+const ICON_SHEET: &str = "ysm:texture/icon";
+const ICON_FALLBACKS: [&str; 3] = ["ysm:texture/gui_icon", "ysm:gui_icon", "ysm:gui/icon"];
+
+struct Layout {
+    x: f32,
+    y: f32,
+}
+
+fn layout(width: f32, height: f32) -> Layout {
+    Layout {
+        x: ((width - PANEL_W) / 2.0).floor().max(2.0),
+        y: ((height - PANEL_H) / 2.0).floor().max(2.0),
+    }
+}
+
+impl Layout {
+    /// A model card: 2 rows of 5, 55 apart, from the main area's top left.
+    fn card(&self, index: usize) -> [f32; 4] {
+        [
+            self.x + 143.0 * UI_SCALE + CARD_STEP_X * (index % 5) as f32,
+            self.y + 28.0 * UI_SCALE + CARD_STEP_Y * (index / 5) as f32,
+            CARD_W,
+            CARD_H,
+        ]
+    }
+
+    fn preview_clip(&self) -> [f32; 4] {
+        [self.x + 5.0 * UI_SCALE, self.y + 29.0 * UI_SCALE, 125.0 * UI_SCALE, 171.0 * UI_SCALE]
+    }
+
+    /// The entity preview's box, as `GuiEntityView` takes it (`[x0, y0, x1, y1]`).
+    fn preview_box(&self) -> [f32; 4] {
+        [self.x + 5.0 * UI_SCALE, self.y + 29.0 * UI_SCALE, self.x + 130.0 * UI_SCALE, self.y + 200.0 * UI_SCALE]
+    }
+
+    /// The scroll/click region of the model grid.
+    fn grid(&self) -> [f32; 4] {
+        [self.x + 143.0 * UI_SCALE, self.y + 25.0 * UI_SCALE, 277.0 * UI_SCALE, 187.0 * UI_SCALE]
+    }
+
+    fn panel(&self) -> [f32; 4] {
+        [self.x, self.y, PANEL_W, PANEL_H]
+    }
+}
+
+struct Rects {
+    count: [f32; 4],
+    texture: [f32; 4],
+    star: [f32; 4],
+    star_category: [f32; 4],
+    all: [f32; 4],
+    import: [f32; 4],
+    search: [f32; 4],
+    prev: [f32; 4],
+    next: [f32; 4],
+    vanilla: [f32; 4],
+}
+
+fn rects(at: &Layout) -> Rects {
+    let (x, y) = (at.x, at.y);
+    Rects {
+        count: [x + 5.0 * UI_SCALE, y + 5.0 * UI_SCALE, 20.0 * UI_SCALE, 20.0 * UI_SCALE],
+        texture: [x + 28.0 * UI_SCALE, y + 5.0 * UI_SCALE, 79.0 * UI_SCALE, 20.0 * UI_SCALE],
+        star: [x + 110.0 * UI_SCALE, y + 5.0 * UI_SCALE, 20.0 * UI_SCALE, 20.0 * UI_SCALE],
+        star_category: [x + 288.0 * UI_SCALE, y + 5.0 * UI_SCALE, 18.0 * UI_SCALE, 18.0 * UI_SCALE],
+        all: [x + 328.0 * UI_SCALE, y + 5.0 * UI_SCALE, 18.0 * UI_SCALE, 18.0 * UI_SCALE],
+        import: [x + 357.0 * UI_SCALE, y + 5.0 * UI_SCALE, 18.0 * UI_SCALE, 18.0 * UI_SCALE],
+        search: [x + 144.0 * UI_SCALE, y + 6.0 * UI_SCALE, 140.0 * UI_SCALE, 16.0 * UI_SCALE],
+        prev: [x + 198.0 * UI_SCALE, y + 215.0 * UI_SCALE, 52.0 * UI_SCALE, 14.0 * UI_SCALE],
+        next: [x + 308.0 * UI_SCALE, y + 215.0 * UI_SCALE, 52.0 * UI_SCALE, 14.0 * UI_SCALE],
+        vanilla: [x + 5.0 * UI_SCALE, y + 215.0 * UI_SCALE, 79.0 * UI_SCALE, 14.0 * UI_SCALE],
+    }
+}
+
+fn inside(rect: [f32; 4], point: [f32; 2]) -> bool {
+    point[0] >= rect[0]
+        && point[0] < rect[0] + rect[2]
+        && point[1] >= rect[1]
+        && point[1] < rect[1] + rect[3]
+}
+
+// ---------------------------------------------------------------------------
+// Screen drawing and state helpers
+// ---------------------------------------------------------------------------
+
+/// YSM's `FlatColorButton`: a dark block, a 1-px cream border while hovered,
+/// a dodger-blue block while selected, and a centred cream label.
+fn flat_button(
+    draw: &mut dyn mod_api::DrawContext,
+    rect: [f32; 4],
+    label: &str,
+    hovered: bool,
+    selected: bool,
+) {
+    draw.fill(rect, if selected { CARD_SELECTED } else { CARD_BG });
+    if hovered {
+        let [x, y, w, h] = rect;
+        draw.fill([x, y + 1.0, 1.0, h - 2.0], CREAM);
+        draw.fill([x, y, w, 1.0], CREAM);
+        draw.fill([x + w - 1.0, y + 1.0, 1.0, h - 2.0], CREAM);
+        draw.fill([x, y + h - 1.0, w, 1.0], CREAM);
+    }
+    let width = draw.text_width(label);
+    draw.text(
+        label,
+        [rect[0] + (rect[2] - width) / 2.0, rect[1] + (rect[3] - 8.0) / 2.0],
+        CREAM,
+        false,
+    );
+}
+
+/// One 16x16 icon from the mod's icon sheet; false when no atlas has it, so
+/// the caller can fall back to a text label.
+fn icon(draw: &mut dyn mod_api::DrawContext, dst: [f32; 4], uv: (f32, f32)) -> bool {
+    let src = [uv.0, uv.1, 16.0, 16.0];
+    if draw.sprite(ICON_SHEET, src, dst, None) {
+        return true;
+    }
+    ICON_FALLBACKS
+        .iter()
+        .any(|name| draw.sprite(name, src, dst, None))
+}
+
+/// The 1-px cream hover border of a card or icon button.
+fn cream_border(draw: &mut dyn mod_api::DrawContext, rect: [f32; 4]) {
+    let [x, y, w, h] = rect;
+    draw.fill([x, y + 1.0, 1.0, h - 2.0], CREAM);
+    draw.fill([x, y, w, 1.0], CREAM);
+    draw.fill([x + w - 1.0, y + 1.0, 1.0, h - 2.0], CREAM);
+    draw.fill([x, y + h - 1.0, w, 1.0], CREAM);
+}
+
+fn ensure_widgets<'a>(
+    _host: &'a dyn ClientHost,
+    state: &'a mut State,
+    screen_rect: [f32; 4],
+) -> (&'a mut Widgets, WidgetId, WidgetId, WidgetId) {
+    let needs_build = state
+        .widgets
+        .as_ref()
+        .is_none_or(|widgets| widgets.rect != screen_rect);
+    if needs_build {
+        let at = layout(screen_rect[2], screen_rect[3]);
+        let areas = rects(&at);
+        let mut group = Widgets::new();
+        let mut field = TextField::new(areas.search, 64);
+        field.message = "YSM search".to_owned();
+        field.text_color = CREAM;
+        let search = group.add_text_field(field);
+        let prev = group.add_button(Button::new(areas.prev, Text::literal("<")));
+        let next = group.add_button(Button::new(areas.next, Text::literal(">")));
+        state.widgets = Some(ScreenWidgets {
+            group,
+            search,
+            prev,
+            next,
+            rect: screen_rect,
+        });
+    }
+    let widgets = state.widgets.as_mut().expect("widgets just built");
+    (
+        &mut widgets.group,
+        widgets.search,
+        widgets.prev,
+        widgets.next,
+    )
+}
+
+/// The models the screen lists: sorted by id (the load order), filtered by
+/// the star category and the search box (id or display name).
+fn filtered(state: &State) -> Vec<usize> {
+    let search = state
+        .widgets
+        .as_ref()
+        .and_then(|widgets| widgets.group.text_field(widgets.search))
+        .map(|field| field.value().to_lowercase())
+        .unwrap_or_default();
+    state
+        .models
+        .iter()
+        .enumerate()
+        .filter(|(_, model)| !state.star_only || state.stars.iter().any(|id| id == &model.id))
+        .filter(|(_, model)| {
+            search.is_empty()
+                || model.id.contains(&search)
+                || model.display.to_lowercase().contains(&search)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn max_page(count: usize) -> usize {
+    count.saturating_sub(1) / CARDS_VISIBLE
+}
+
+fn toggle_star(state: &mut State, id: &str) {
+    if let Some(at) = state.stars.iter().position(|star| star == id) {
+        state.stars.remove(at);
+    } else {
+        state.stars.push(id.to_owned());
+    }
+    state.dirty = true;
+}
+
+fn select_model(state: &mut State, id: &str) {
+    if state.selected.as_deref() != Some(id) {
+        state.selected = Some(id.to_owned());
+        state.texture_index = 0;
+        state.dirty = true;
+    }
+}
+
+/// Cycles the selected model's texture (the left strip's texture buttons).
+fn cycle_texture(state: &mut State) {
+    let count = state
+        .selected
+        .as_deref()
+        .and_then(|id| state.models.iter().find(|model| &model.id == id))
+        .map_or(0, |model| model.textures.len());
+    if count > 0 {
+        state.texture_index = (state.texture_index + 1) % count;
+        state.dirty = true;
+    }
+}
+
+/// Word-wraps `text` to lines no wider than `limit` GUI pixels, at most
+/// `max_lines` of them (`font.split`).
+fn wrap_lines(
+    draw: &dyn mod_api::DrawContext,
+    text: &str,
+    limit: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let candidate = match lines.last() {
+            None => word.to_owned(),
+            Some(last) => format!("{last} {word}"),
+        };
+        if draw.text_width(&candidate) <= limit || lines.is_empty() {
+            match lines.last_mut() {
+                Some(last) => *last = candidate,
+                None => lines.push(candidate),
+            }
+        } else if lines.len() >= max_lines {
+            break;
+        } else {
+            lines.push(word.to_owned());
+        }
+    }
+    if lines.is_empty() {
+        lines.push(text.to_owned());
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// Hooks
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct Ysm;
+
+#[mod_api::horizon_mod]
+impl Hooks for Ysm {
+    fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+        let _ = registrar.register_key_mapping(
+            KeyRegistration::new(KEY_MENU, "key.keyboard.y").label("Yes Steve Model"),
+        );
+        let _ = registrar.register_setting(SettingSpec::toggle(
+            "enabled",
+            "ysm.setting.enabled",
+            true,
+        ));
+        let _ = registrar.register_setting(SettingSpec::toggle(
+            "debug",
+            "ysm.setting.debug",
+            false,
+        ));
+    }
+
+    fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
+        // Heartbeat: a 1 Hz tick log that runs whether or not the player model
+        // renders, so the log can tell a dead group from a silent render hook.
+        let now = host.millis();
+        if now - state_heartbeat().load(Ordering::Relaxed) >= 1000 {
+            state_heartbeat().store(now, Ordering::Relaxed);
+            let fired = with_state(|s| s.pose_debug.is_some());
+            log::info!("ysm tick: alive, render_hook_fired={fired}");
+        }
+        // The menu's model preview: (re)raster the selected model into the GUI
+        // atlas when the menu is open and the selection moved, free it when the
+        // menu closes. All the work runs here — in the tick, never per frame.
+        if CLOSE_REQUIRED.swap(false, Ordering::Relaxed) {
+            host.mod_screen_close(MOD);
+        }
+        if host.mod_screen() == Some(MOD) {
+            ensure_preview_uploaded(host);
+        } else if with_state(|state| state.preview_uploaded.take().is_some()) {
+            let _ = host.free_dynamic_texture(&Identifier::parse("ysm:preview/selected").unwrap());
+        }
+        if host.consume_click(MOD, KEY_MENU) {
+            if host.mod_screen() == Some(MOD) {
+                host.mod_screen_close(MOD);
+            } else {
+                let _ = host.mod_screen_open(MOD);
+            }
+        }
+        // First tick: initial selection scan, still cheap. Pop one queued model
+        // under the lock, then run the heavy decode with the lock released: an
+        // engine budget overrun cannot re-enter a held mutex, so an interrupted
+        // import degrades to a retry instead of killing the whole group.
+        let job = with_state(|state| {
+            if !state.loaded {
+                state.loaded = true;
+                let (selected, texture, stars) = load_selection(&*host);
+                state.selected = selected;
+                state.texture_index = texture;
+                state.stars = stars;
+                let files = scan_ysm_files(&*host);
+                queue_files(state, files);
+            }
+            // One pending `.ysm` a tick keeps each call inside the wasm budget.
+            state.pending.pop_front()
+        });
+        if let Some(name) = job {
+            let id = model_id_of(&name);
+            let outcome = data_path(&name)
+                .ok_or_else(|| "invalid file name".to_owned())
+                .and_then(|path| host.data_files().read(&path).map_err(|_| "read failed".to_owned()))
+                .and_then(|bytes| model::load_ysm(&id, &bytes));
+            with_state(|state| match outcome {
+                Ok(entry) => {
+                    log::info!(
+                        "ysm: loaded model {} ({}) from {name}, {} bones, {} textures",
+                        entry.id,
+                        entry.display,
+                        entry.geo.bones.len(),
+                        entry.textures.len()
+                    );
+                    state.models.retain(|model| model.id != entry.id);
+                    state.models.push(entry);
+                    state.models.sort_by(|a, b| a.id.cmp(&b.id));
+                }
+                Err(error) => {
+                    log::warn!("ysm: cannot load {name}: {error}");
+                    state.import_status = Some(format!("{name}: {error}"));
+                }
+            });
+        }
+        with_state(|state| {
+            // Poll the native picker's outcome.
+            if state.import_poll > 0 {
+                state.import_poll -= 1;
+                match host.data_file_import(MOD) {
+                    DataFileImport::Picking => {}
+                    DataFileImport::Done { copied } => {
+                        state.import_poll = 0;
+                        state.import_status = Some(format!("imported {copied} file(s)"));
+                        if copied > 0 {
+                            let files = scan_ysm_files(&*host);
+                            queue_files(state, files);
+                        }
+                    }
+                    DataFileImport::Unavailable => {
+                        state.import_poll = 0;
+                        state.import_status = Some("picker unavailable".to_owned());
+                    }
+                    _ => {
+                        state.import_poll = 0;
+                    }
+                }
+            }
+            activate_textures(&mut *host, state);
+            if state.dirty && host.millis().saturating_sub(state.saved_at) > 400 {
+                state.dirty = false;
+                state.saved_at = host.millis();
+                save_selection(&*host, state);
+            }
+        });
+    }
+
+    fn render_player_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut RenderPlayerPreEvent<'_>,
+    ) -> Flow {
+        if !enabled(host) {
+            return Flow::Continue;
+        }
+        let player = event.player;
+        let pose = render::PoseInput {
+            age: f64::from(player.age),
+            head_yaw: player.head_yaw,
+            pitch: player.pitch,
+            body_yaw: player.body_yaw,
+            walk_speed: player.walk_speed,
+            walk_position: player.walk_position,
+            hurt_time: player.hurt_time,
+            death_time: player.death_time,
+            on_ground: player.on_ground,
+        };
+        let mut guard = STATE.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(state) = guard.as_mut() else {
+            return Flow::Continue;
+        };
+        let Some(model_id) = state.selected.as_deref() else {
+            return Flow::Continue;
+        };
+        let Some(index) = state.models.iter().position(|model| model.id == model_id) else {
+            return Flow::Continue;
+        };
+        let Some(active) = state.active.as_ref() else {
+            return Flow::Continue;
+        };
+        if active.model != model_id {
+            return Flow::Continue;
+        }
+        let sprite = active.sprite.clone();
+        let mirror = active.mirror.clone();
+        let memory = state.anims.entry(player.id).or_default();
+        let entry = &state.models[index];
+        let animation = render::choose(&entry.anims, &pose, memory);
+        state.pose_debug = Some((
+            pose.age,
+            pose.walk_speed,
+            pose.on_ground,
+            memory.name.clone(),
+            animation.map_or(0.0, |(_, tick)| tick),
+        ));
+        // Log the pose twice a second: the player cannot read the menu's debug
+        // line while walking, but the log captures the walk afterward.
+        let now = host.millis();
+        if now - state.last_pose_log >= 250 {
+            state.last_pose_log = now;
+            state.pose_history.push((
+                memory.name.clone(),
+                pose.on_ground,
+                pose.walk_speed,
+            ));
+            if state.pose_history.len() > 64 {
+                state.pose_history.remove(0);
+            }
+        }
+        render::draw(
+            &entry.geo,
+            animation,
+            &pose,
+            &sprite,
+            mirror.as_deref(),
+            &mut *event.draw,
+        );
+        event.cancelled = true;
+        Flow::Cancel
+    }
+
+    fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        if host.mod_screen() != Some(MOD) {
+            return;
+        }
+        let [width, height] = event.draw.size();
+        let mouse = event.screen.mouse;
+        let mut guard = STATE.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        let draw = &mut *event.draw;
+        let at = layout(width, height);
+        let areas = rects(&at);
+
+        // Page clamp and the widget group (the search field, the page buttons).
+        let listed = filtered(state);
+        let pages = max_page(listed.len()) + 1;
+        if state.page >= pages {
+            state.page = pages - 1;
+        }
+        ensure_widgets(host, state, event.screen.rect);
+        if let Some(widgets) = state.widgets.as_mut() {
+            if let Some(button) = widgets.group.button_mut(widgets.prev) {
+                button.active = state.page > 0;
+            }
+            if let Some(button) = widgets.group.button_mut(widgets.next) {
+                button.active = state.page + 1 < pages;
+            }
+            if let Some(field) = widgets.group.text_field_mut(widgets.search) {
+                field.suggestion = if field.value().is_empty() {
+                    Some("Search".to_owned())
+                } else {
+                    None
+                };
+            }
+        }
+
+        // The two charcoal panels with the 3-pixel gap, and the divider.
+        draw.fill([0.0, 0.0, width, height], OVERLAY);
+        draw.fill([at.x, at.y, 135.0 * UI_SCALE, PANEL_H], BG);
+        draw.fill([at.x + 138.0 * UI_SCALE, at.y, PANEL_W - 138.0 * UI_SCALE, PANEL_H], BG);
+        draw.fill([at.x + 351.0 * UI_SCALE, at.y + 7.0 * UI_SCALE, 1.0, 14.0 * UI_SCALE], CREAM);
+
+        // Left strip, top row: texture count, texture switcher, star.
+        let selected_entry = state
+            .selected
+            .as_deref()
+            .and_then(|id| state.models.iter().find(|model| &model.id == id));
+        let count_label = selected_entry
+            .map(|entry| entry.textures.len().to_string())
+            .unwrap_or_default();
+        flat_button(draw, areas.count, &count_label, inside(areas.count, mouse), false);
+        flat_button(draw, areas.texture, "", inside(areas.texture, mouse), false);
+        if !icon(
+            draw,
+            [
+                areas.texture[0] + (areas.texture[2] - 16.0 * UI_SCALE) / 2.0,
+                areas.texture[1] + 2.0 * UI_SCALE,
+                16.0 * UI_SCALE,
+                16.0 * UI_SCALE,
+            ],
+            (32.0, 16.0),
+        ) {
+            let label = selected_entry
+                .and_then(|entry| entry.textures.get(state.texture_index))
+                .map(|texture| texture.name.clone())
+                .unwrap_or_else(|| "TEX".to_owned());
+            draw.text(&label, [areas.texture[0] + 6.0 * UI_SCALE, areas.texture[1] + 6.0 * UI_SCALE], CREAM, false);
+        }
+        let starred = state
+            .selected
+            .as_deref()
+            .is_some_and(|id| state.stars.iter().any(|star| star == id));
+        flat_button(draw, areas.star, "", inside(areas.star, mouse), false);
+        if !icon(
+            draw,
+            [areas.star[0] + 2.0 * UI_SCALE, areas.star[1] + 2.0 * UI_SCALE, 16.0 * UI_SCALE, 16.0 * UI_SCALE],
+            if starred { (16.0, 0.0) } else { (0.0, 0.0) },
+        ) {
+            draw.text(
+                if starred { "*" } else { "o" },
+                [areas.star[0] + 7.0 * UI_SCALE, areas.star[1] + 6.0 * UI_SCALE],
+                CREAM,
+                false,
+            );
+        }
+
+        // The preview: the software-rasterized model texture when one is up
+        // for the current selection, the vanilla entity as the fallback.
+        let _ = draw.push_clip(at.preview_clip());
+        let preview = with_state(|state| {
+            state
+                .preview_uploaded
+                .as_ref()
+                .map(|(_id, _texture, width, height)| (*width, *height))
+        });
+        match preview {
+            Some((width, height)) => {
+                draw.sprite(
+                    PREVIEW_ID,
+                    [0.0, 0.0, width as f32, height as f32],
+                    at.preview_box(),
+                    None,
+                );
+            }
+            None => {
+                if let Some(player) = host.local_player() {
+                    let view = GuiEntityView::new(
+                        at.preview_box(),
+                        70.0 * UI_SCALE,
+                        0.0625 * UI_SCALE,
+                        GuiEntityLook::At(mouse),
+                    );
+                    let _ = draw.entity(&GuiEntity::existing(player.entity()), view);
+                }
+            }
+        }
+        let _ = draw.pop_clip();
+
+        // The model's name under the preview, centred and wrapped at 125 px.
+        if let Some(entry) = selected_entry {
+            let lines = wrap_lines(draw, &entry.display, 125.0 * UI_SCALE, 2);
+            let mut line_y = at.y + 205.0 * UI_SCALE;
+            for line in &lines {
+                let line_width = draw.text_width(line);
+                draw.text(
+                    line,
+                    [at.x + (135.0 * UI_SCALE - line_width) / 2.0, line_y],
+                    CREAM,
+                    false,
+                );
+                line_y += 10.0 * UI_SCALE;
+            }
+        }
+        flat_button(
+            draw,
+            areas.vanilla,
+            "Vanilla",
+            inside(areas.vanilla, mouse),
+            state.selected.is_none(),
+        );
+
+        // Category and import icons on the main area's top right.
+        flat_button(draw, areas.all, "", inside(areas.all, mouse), !state.star_only);
+        if !icon(draw, [areas.all[0] + 1.0 * UI_SCALE, areas.all[1] + 1.0 * UI_SCALE, 16.0 * UI_SCALE, 16.0 * UI_SCALE], (32.0, 0.0)) {
+            draw.text("A", [areas.all[0] + 6.0 * UI_SCALE, areas.all[1] + 5.0 * UI_SCALE], CREAM, false);
+        }
+        flat_button(
+            draw,
+            areas.star_category,
+            "",
+            inside(areas.star_category, mouse),
+            state.star_only,
+        );
+        if !icon(
+            draw,
+            [areas.star_category[0] + 1.0 * UI_SCALE, areas.star_category[1] + 1.0 * UI_SCALE, 16.0 * UI_SCALE, 16.0 * UI_SCALE],
+            (0.0, 0.0),
+        ) {
+            draw.text("S", [areas.star_category[0] + 6.0 * UI_SCALE, areas.star_category[1] + 5.0 * UI_SCALE], CREAM, false);
+        }
+        flat_button(draw, areas.import, "", inside(areas.import, mouse), false);
+        if !icon(
+            draw,
+            [areas.import[0] + 1.0 * UI_SCALE, areas.import[1] + 1.0 * UI_SCALE, 16.0 * UI_SCALE, 16.0 * UI_SCALE],
+            (80.0, 0.0),
+        ) {
+            draw.text("I", [areas.import[0] + 6.0 * UI_SCALE, areas.import[1] + 5.0 * UI_SCALE], CREAM, false);
+        }
+
+        // The model cards: 2 rows of 5, dark blocks with a cream hover border.
+        let first = state.page * CARDS_VISIBLE;
+        for index in 0..CARDS_VISIBLE {
+            let Some(model_index) = listed.get(first + index) else {
+                break;
+            };
+            let entry = &state.models[*model_index];
+            let rect = at.card(index);
+            let is_selected = state.selected.as_deref() == Some(entry.id.as_str());
+            draw.fill(rect, if is_selected { CARD_SELECTED } else { CARD_BG });
+            if inside(rect, mouse) {
+                cream_border(draw, rect);
+            }
+            let lines = wrap_lines(draw, &entry.display, 45.0 * UI_SCALE, 2);
+            if lines.len() > 1 {
+                for (row, line) in lines.iter().enumerate() {
+                    let line_width = draw.text_width(line);
+                    draw.text(
+                        line,
+                        [rect[0] + (rect[2] - line_width) / 2.0, rect[1] + rect[3] - 19.0 * UI_SCALE + row as f32 * 9.0 * UI_SCALE],
+                        CREAM,
+                        false,
+                    );
+                }
+            } else {
+                let line_width = draw.text_width(&lines[0]);
+                draw.text(
+                    &lines[0],
+                    [rect[0] + (rect[2] - line_width) / 2.0, rect[1] + rect[3] - 15.0 * UI_SCALE],
+                    CREAM,
+                    false,
+                );
+            }
+        }
+
+        // The search field and page buttons (vanilla widgets).
+        if let Some(widgets) = state.widgets.as_mut() {
+            let _ = widgets.group.draw(draw, host, mouse);
+        }
+
+        // Page info and the debug line.
+        let info = format!("{}/{}", state.page + 1, pages);
+        let info_width = draw.text_width(&info);
+        draw.text(
+            &info,
+            [at.x + 138.0 * UI_SCALE + 139.5 * UI_SCALE - info_width / 2.0, at.y + 217.0 * UI_SCALE],
+            CREAM,
+            false,
+        );
+        let debug = match state.pose_debug.as_ref() {
+            Some((age, walk, ground, anim, tick)) => {
+                format!("ysm 0.1.0 | age={age:.1} walk={walk:.2} g={} anim={anim} tick={tick:.1}", *ground as u8)
+            }
+            None => "ysm 0.1.0 (waiting for pose event)".to_owned(),
+        };
+        draw.text(&debug, [at.x + 2.0 * UI_SCALE, at.y + 226.0 * UI_SCALE], DEBUG_GRAY, false);
+        // One line of the recent 16 s of pose samples, so a walk's data is
+        // readable after the fact: the player cannot watch numbers while moving.
+        if !state.pose_history.is_empty() {
+            let n = state.pose_history.len();
+            let mut anims: Vec<(String, usize)> = Vec::new();
+            let mut ground = 0usize;
+            let mut walk_max = 0.0f32;
+            for (anim, g, walk) in &state.pose_history {
+                match anims.iter_mut().find(|(a, _)| a == anim) {
+                    Some((_, c)) => *c += 1,
+                    None => anims.push((anim.clone(), 1)),
+                }
+                if *g {
+                    ground += 1;
+                }
+                if *walk > walk_max {
+                    walk_max = *walk;
+                }
+            }
+            anims.sort_by(|a, b| b.1.cmp(&a.1));
+            let parts: Vec<String> = anims
+                .iter()
+                .map(|(a, c)| format!("{a} {}", c * 100 / n))
+                .collect();
+            let hist = format!(
+                "hist({}s): {} | g1 {}% | maxwalk {:.2}",
+                n / 4,
+                parts.join(" "),
+                ground * 100 / n,
+                walk_max,
+            );
+            draw.text(&hist, [at.x + 2.0 * UI_SCALE, at.y + 216.0 * UI_SCALE], DEBUG_GRAY, false);
+        }
+        if let Some(status) = state.import_status.as_deref() {
+            // Inside the panel's bottom-right: below the panel it falls off short
+            // windows, and then nobody can read the actual error.
+            draw.text(status, [at.x + 143.0 * UI_SCALE, at.y + 180.0 * UI_SCALE], GRAY, false);
+        }
+    }
+
+    fn screen_mouse_button_pressed_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseButtonPressedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(MOD) || event.screen.id != "mod" {
+            return Flow::Continue;
+        }
+        let mouse = event.screen.mouse;
+        let button = event.button;
+        let screen_rect = event.screen.rect;
+        let mut do_import = false;
+        let consumed = with_state(|state| {
+            let at = layout(screen_rect[2], screen_rect[3]);
+            let areas = rects(&at);
+            let (group, _search, prev, next) = ensure_widgets(host, state, screen_rect);
+            let outcome = group.mouse_pressed(host, mouse, button, event.modifiers);
+            if outcome.handled() {
+                if let Outcome::Pressed(id) = outcome {
+                    if id == prev && state.page > 0 {
+                        state.page -= 1;
+                    }
+                    if id == next {
+                        state.page += 1;
+                    }
+                }
+                return true;
+            }
+            if !inside(at.panel(), mouse) {
+                return false;
+            }
+            if inside(areas.count, mouse) || inside(areas.texture, mouse) {
+                cycle_texture(state);
+                return true;
+            }
+            if inside(areas.star, mouse) {
+                if let Some(id) = state.selected.clone() {
+                    toggle_star(state, &id);
+                }
+                return true;
+            }
+            if inside(areas.star_category, mouse) {
+                state.star_only = true;
+                state.page = 0;
+                return true;
+            }
+            if inside(areas.all, mouse) {
+                state.star_only = false;
+                state.page = 0;
+                return true;
+            }
+            if inside(areas.import, mouse) {
+                do_import = true;
+                return true;
+            }
+            if inside(areas.vanilla, mouse) {
+                state.selected = None;
+                state.texture_index = 0;
+                state.dirty = true;
+                return true;
+            }
+            // A model card: left click selects, right click cycles its texture.
+            let listed = filtered(state);
+            let listed_len = listed.len();
+            let pages = max_page(listed_len) + 1;
+            if state.page >= pages {
+                state.page = pages - 1;
+            }
+            let first = state.page * CARDS_VISIBLE;
+            for index in 0..CARDS_VISIBLE {
+                let Some(model_index) = listed.get(first + index) else {
+                    break;
+                };
+                let rect = at.card(index);
+                if !inside(rect, mouse) {
+                    continue;
+                }
+                let id = state.models[*model_index].id.clone();
+                if button == 1 && state.selected.as_deref() == Some(id.as_str()) {
+                    cycle_texture(state);
+                } else {
+                    select_model(state, &id);
+                }
+                return true;
+            }
+            // The rest of the panel swallows the click, like a plain screen.
+            true
+        });
+        if do_import {
+            start_import(host);
+        }
+        if consumed {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn screen_mouse_button_released_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseButtonReleasedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(MOD) || event.screen.id != "mod" {
+            return Flow::Continue;
+        }
+        let handled = with_state(|state| {
+            state
+                .widgets
+                .as_mut()
+                .map(|widgets| widgets.group.mouse_released(event.button).handled())
+                .unwrap_or(false)
+        });
+        if handled {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn screen_mouse_dragged_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseDraggedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(MOD) || event.screen.id != "mod" {
+            return Flow::Continue;
+        }
+        let handled = with_state(|state| {
+            state
+                .widgets
+                .as_mut()
+                .map(|widgets| {
+                    widgets
+                        .group
+                        .mouse_dragged(host, event.screen.mouse, event.button)
+                        .handled()
+                })
+                .unwrap_or(false)
+        });
+        if handled {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn screen_mouse_scrolled_pre(
+        &self,
+        _host: &dyn ClientHost,
+        event: &mut ScreenMouseScrolledPreEvent<'_>,
+    ) -> Flow {
+        if event.screen.id != "mod" {
+            return Flow::Continue;
+        }
+        let mouse = event.screen.mouse;
+        let screen_rect = event.screen.rect;
+        let consumed = with_state(|state| {
+            let at = layout(screen_rect[2], screen_rect[3]);
+            if !inside(at.grid(), mouse) {
+                return false;
+            }
+            let pages = max_page(filtered(state).len()) + 1;
+            if event.scroll[1] > 0.0 && state.page > 0 {
+                state.page -= 1;
+            } else if event.scroll[1] < 0.0 && state.page + 1 < pages {
+                state.page += 1;
+            }
+            true
+        });
+        if consumed {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn screen_key_pressed_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenKeyPressedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(MOD) || event.screen.id != "mod" {
+            return Flow::Continue;
+        }
+        let screen_rect = event.screen.rect;
+        let mut consumed = false;
+        with_state(|state| {
+            let (group, search, _, _) = ensure_widgets(host, state, screen_rect);
+            let outcome = group.key_pressed(host, event.key, event.modifiers);
+            if outcome.handled() {
+                consumed = true;
+                return;
+            }
+            // While the search box has the focus, keys must not close the
+            // screen or trigger shortcuts; only Esc keeps its way out.
+            if group.focused() == Some(search) && event.key != "key.keyboard.escape" {
+                consumed = true;
+            }
+        });
+        if consumed {
+            return Flow::Cancel;
+        }
+        match event.key {
+            "key.keyboard.i" => {
+                start_import(host);
+                Flow::Cancel
+            }
+            "key.keyboard.y" => {
+                CLOSE_REQUIRED.store(true, Ordering::Relaxed);
+                Flow::Cancel
+            }
+            _ => Flow::Continue,
+        }
+    }
+
+    fn screen_char_typed_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenCharTypedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(MOD) || event.screen.id != "mod" {
+            return Flow::Continue;
+        }
+        let screen_rect = event.screen.rect;
+        let mut search_changed = false;
+        let consumed = with_state(|state| {
+            let (group, search, _, _) = ensure_widgets(host, state, screen_rect);
+            let outcome = group.char_typed(host, event.c);
+            if let Outcome::Changed(id) = outcome {
+                if id == search {
+                    search_changed = true;
+                }
+            }
+            outcome.handled()
+        });
+        if search_changed {
+            with_state(|state| state.page = 0);
+        }
+        if consumed {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+}

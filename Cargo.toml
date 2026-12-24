@@ -1,0 +1,23 @@
+[package]
+name = "ysm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+horizon-mod-api = { path = "../horizon/crates/horizon-mod-api" }
+log = "0.4"
+serde_json = "1"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+md-5 = "0.10"
+flate2 = "1"
+png = "0.18"
+image-webp = "0.2"
+base64 = "0.22"
+ruzstd = "0.9"
+
+[package.metadata.horizon]
+sdk = "2da1c007d805b4090fc10812762944a3d1a59667"
+
+[workspace]
