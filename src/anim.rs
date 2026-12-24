@@ -126,6 +126,9 @@ pub struct BoneAnim {
 #[derive(Clone, Debug)]
 pub struct Animation {
     pub name: String,
+    /// `(tick, effect name)` cues from Bedrock `sound_effects` / `particle_effects`.
+    pub sound_effects: Vec<(f64, String)>,
+    pub particle_effects: Vec<(f64, String)>,
     pub length: f64,
     pub looping: bool,
     pub hold: bool,
@@ -329,10 +332,27 @@ pub fn parse(json: &str) -> Result<AnimFile, String> {
             }
         };
         let loop_kind = parse_loop(holder.get("loop"));
+        let cues = |key: &str| -> Vec<(f64, String)> {
+            let Some(map) = holder.get(key).and_then(Value::as_object) else {
+                return Vec::new();
+            };
+            let mut out: Vec<(f64, String)> = map
+                .iter()
+                .filter_map(|(tick, value)| {
+                    let tick = tick.parse::<f64>().ok()?;
+                    let effect = value.get("effect").and_then(Value::as_str)?;
+                    Some((tick, effect.to_owned()))
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.total_cmp(&b.0));
+            out
+        };
         file.animations.insert(
             name.clone(),
             Animation {
                 name: name.clone(),
+                sound_effects: cues("sound_effects"),
+                particle_effects: cues("particle_effects"),
                 length,
                 looping: loop_kind == LoopKind::Loop,
                 hold: loop_kind == LoopKind::Hold,
