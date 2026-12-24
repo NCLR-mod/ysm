@@ -408,3 +408,8 @@ pub(crate) fn load(host: &dyn ClientHost, key: &str, bytes: &[u8]) -> Result<Mod
     Ok(entry)
 }
 
+
+/// Snapshot of a model id as a safe, portable single file name.
+pub(crate) fn safe_file_name(id: &str) -> String {
+    id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
+}
