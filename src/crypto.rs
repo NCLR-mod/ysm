@@ -758,17 +758,27 @@ pub fn read_v4(data: &[u8]) -> Result<V4Container, String> {
             stored.to_vec()
         };
         if index == 0 {
-            if encoding != "BLAKE3" {
+            if encoding != "BLAKE3" && encoding != "ED25519" {
                 return Err(format!("YSGP2 verification method {encoding} is not supported"));
             }
             let expected: [u8; 32] = payload[..32].try_into().unwrap();
-            let sig_len = u16::from_le_bytes(payload[32..34].try_into().unwrap());
-            if sig_len != 0 {
+            let sig_len = u16::from_le_bytes(payload[32..34].try_into().unwrap()) as usize;
+            if 34 + sig_len != payload.len() {
                 return Err("YSGP2 verification signature length is invalid".into());
             }
-            let actual = blake3::hash(&data[..data_offset]);
+            let input = &data[..data_offset];
+            let actual = blake3::hash(input);
             if actual.as_bytes() != &expected {
                 return Err("YSGP2 preamble verification failed".into());
+            }
+            let status = crate::signature::verify(input, &payload[34..]);
+            if crate::signature::strict()
+                && matches!(
+                    status,
+                    crate::signature::Status::Untrusted | crate::signature::Status::Malformed
+                )
+            {
+                return Err(format!("YSGP2 Ed25519 signature verification failed: {status:?}"));
             }
         } else if hash != &[0u8; 32] && blake3::hash(&payload).as_bytes() != hash {
             return Err(format!("YSGP2 chunk {type_} data hash mismatch"));

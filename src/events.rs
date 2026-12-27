@@ -17,6 +17,8 @@ pub const PLAY_SOUND: &str = "ysm:play_sound";
 pub const SET_ANIMATION: &str = "ysm:set_animation";
 /// Response: `{"model":<id|null>,"animation":<name|null>,"cache":{"hot":n,"cold":n,"swept":n}}`.
 pub const STATUS: &str = "ysm:status";
+/// Payload: `{"model":"<id>","status":"Unsigned|Untrusted|Verified|Malformed"}`.
+pub const SIGNATURE: &str = "ysm:signature";
 
 static REQUESTS: OnceLock<Mutex<Vec<(String, usize)>>> = OnceLock::new();
 

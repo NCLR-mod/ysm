@@ -11,6 +11,7 @@ mod controller;
 mod events;
 mod physics;
 mod render_ext;
+mod signature;
 mod sound;
 mod storage;
 mod ysm_commands;
@@ -106,6 +107,8 @@ struct State {
     /// Recorded physics snapshots (one JSON line per sample) for offline review.
     physics_frames: Vec<String>,
     last_physics_record: u64,
+    /// Last container Ed25519 verification status.
+    signature_status: Option<signature::Status>,
 }
 
 /// The screen's widget group plus the ids this screen cares about, rebuilt
@@ -177,6 +180,7 @@ impl Default for State {
             roulette_index: 0,
             physics_frames: Vec::new(),
             last_physics_record: 0,
+            signature_status: None,
         }
     }
 }
@@ -655,13 +659,14 @@ fn row_rect(at: &Layout, index: usize) -> [f32; 4] {
 }
 
 /// Feature toggle rows shown on the settings tab.
-const SETTING_KEYS: [(&str, &str); 7] = [
+const SETTING_KEYS: [(&str, &str); 8] = [
     ("enabled", "Model"),
     ("hud", "Top-left model"),
     ("arms", "First-person arms"),
     ("sound", "Cue sounds"),
     ("physics", "Physics"),
     ("physics_rec", "Physics record"),
+    ("strict_signature", "Strict signature"),
     ("debug", "Debug tracker"),
 ];
 
@@ -680,6 +685,11 @@ fn debug_lines(state: &State, _host: &dyn ClientHost) -> Vec<String> {
     }
     lines.push(format!("pose_history={}", state.pose_history.len()));
     lines.push(format!("physics_frames={}", state.physics_frames.len()));
+    lines.push(format!(
+        "signature={:?} strict={}",
+        state.signature_status,
+        signature::strict()
+    ));
     lines
 }
 
@@ -1003,6 +1013,9 @@ impl Hooks for Ysm {
         // under the lock, then run the heavy decode with the lock released: an
         // engine budget overrun cannot re-enter a held mutex, so an interrupted
         // import degrades to a retry instead of killing the whole group.
+        if !with_state(|state| state.loaded) {
+            signature::load_trusted_keys(&*host);
+        }
         let job = with_state(|state| {
             if !state.loaded {
                 state.loaded = true;
@@ -1012,6 +1025,9 @@ impl Hooks for Ysm {
                 state.stars = prefs.stars;
                 state.settings = prefs.settings;
                 state.anim_override = prefs.anim_override;
+                signature::set_strict(
+                    state.settings.get("strict_signature").copied().unwrap_or(false),
+                );
                 let files = sources::scan(&*host);
                 queue_files(state, files);
             }
@@ -1020,10 +1036,19 @@ impl Hooks for Ysm {
         });
         if let Some(name) = job {
             let id = sources::model_id_of(&name);
+            signature::clear_last();
             let outcome = sources::read(&*host, &name)
                 .and_then(|bytes| sources::load(&*host, &name, &bytes));
             if outcome.is_ok() {
                 storage::touch(&*host, &name, now);
+                if let Some(status) = signature::last_status() {
+                    with_state(|state| state.signature_status = Some(status));
+                    events::emit(
+                        &*host,
+                        events::SIGNATURE,
+                        &serde_json::json!({"model": id, "status": format!("{status:?}")}).to_string(),
+                    );
+                }
             }
             with_state(|state| match outcome {
                 Ok(entry) => {
@@ -1590,6 +1615,10 @@ impl Hooks for Ysm {
                             if inside(row_rect(&at, index), mouse) {
                                 let current = pref_bool(state, host, key, true);
                                 state.settings.insert((*key).to_owned(), !current);
+                                if *key == "strict_signature" {
+                                    signature::set_strict(!current);
+                                    signature::load_trusted_keys(host);
+                                }
                                 state.dirty = true;
                                 hit = true;
                                 break;
