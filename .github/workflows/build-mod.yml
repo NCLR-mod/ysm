@@ -1,0 +1,105 @@
+name: build-mod
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon runner
+        run: |
+          set -euxo pipefail
+          uname -m
+          test "$(uname -m)" = "arm64"
+          sw_vers
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Clone NCLR
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 https://github.com/NativeCraftLauncherRust/NCLR.git "$RUNNER_TEMP/NCLR"
+
+      - name: Prepare Horizon
+        env:
+          HORIZON_DIR: ${{ runner.temp }}/horizon
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP/NCLR/scripts"
+          bash prepare-horizon.sh
+
+      - name: Build mod tools and wasm-std
+        env:
+          HORIZON_DIR: ${{ runner.temp }}/horizon
+        run: |
+          set -euxo pipefail
+          cd "$HORIZON_DIR"
+          CARGO_INCREMENTAL=0 cargo build \
+            --manifest-path "$HORIZON_DIR/Cargo.toml" \
+            --target-dir "$HORIZON_DIR/target" \
+            --profile fast \
+            -p cargo-horizon-mod -p horizon-mod-wasm \
+            --bin cargo-horizon-mod --bin nclr-wasm-verify \
+            --features horizon-mod-wasm/release-verifier
+          mkdir -p "$RUNNER_TEMP/wasm-std"
+          PATH="$HORIZON_DIR/target/fast:$PATH" \
+            cargo horizon-mod wasm-std "$RUNNER_TEMP/wasm-std/horizon-wasm-std.wasm"
+
+      - name: Build and package hmod
+        env:
+          HORIZON_DIR: ${{ runner.temp }}/horizon
+        run: |
+          set -euxo pipefail
+          MOD_ID="$(sed -n 's/^id = "\(.*\)".*/\1/p' horizon-mod.toml | head -n 1)"
+          MOD_VERSION="$(sed -n 's/^version = "\(.*\)".*/\1/p' horizon-mod.toml | head -n 1)"
+          test -n "$MOD_ID" && test -n "$MOD_VERSION"
+
+          # The source Cargo.toml points at the maintainer's local engine tree;
+          # redirect it to the prepared Horizon tree on this runner.
+          STAGE="$HORIZON_DIR/build-mods/$MOD_ID"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp -R . "$STAGE/"
+          rm -rf "$STAGE/.git" "$STAGE/target" "$STAGE/mod.wasm" "$STAGE/.github"
+          find "$STAGE" -name '*.hmod' -delete
+          sed -i '' "s|/Users/tiaolou/horizon/crates/|$HORIZON_DIR/crates/|g" "$STAGE/Cargo.toml"
+
+          cd "$STAGE"
+          PATH="$HORIZON_DIR/target/fast:$PATH" \
+          CARGO_INCREMENTAL=0 \
+            cargo horizon-mod build --wasm
+
+          HMOD="$STAGE/target/horizon-mod/$MOD_ID.hmod"
+          test -f "$HMOD"
+
+          "$HORIZON_DIR/target/fast/nclr-wasm-verify" \
+            "$RUNNER_TEMP/wasm-std" "$HMOD"
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$HMOD" "$GITHUB_WORKSPACE/dist/$MOD_ID.hmod"
+          cp "$STAGE/mod.wasm" "$GITHUB_WORKSPACE/dist/$MOD_ID-$MOD_VERSION.wasm"
+          (cd "$GITHUB_WORKSPACE/dist" && shasum -a 512 "$MOD_ID.hmod" > SHA512SUMS)
+          (cd "$GITHUB_WORKSPACE" && zip -q -r "dist/$MOD_ID-$MOD_VERSION-hmod.zip" dist/"$MOD_ID.hmod" dist/SHA512SUMS)
+          echo "MOD_ID=$MOD_ID" >> "$GITHUB_ENV"
+          echo "MOD_VERSION=$MOD_VERSION" >> "$GITHUB_ENV"
+
+      - name: Upload hmod artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.MOD_ID }}-${{ env.MOD_VERSION }}-hmod
+          path: |
+            dist/*.hmod
+            dist/SHA512SUMS
+            dist/*-hmod.zip
+          if-no-files-found: error
