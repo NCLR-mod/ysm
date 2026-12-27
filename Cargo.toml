@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-horizon-mod-api = { path = "../horizon/crates/horizon-mod-api" }
+horizon-mod-api = { path = "/Users/tiaolou/horizon/crates/horizon-mod-api" }
 log = "0.4"
 serde_json = "1"
 aes = "0.8"
@@ -34,6 +34,6 @@ default = ["global-dir"]
 global-dir = []
 
 [package.metadata.horizon]
-sdk = "2da1c007d805b4090fc10812762944a3d1a59667"
+sdk = "69ab572dbd1bf2f2924a424f791014e09d9d0b50"
 
 [workspace]

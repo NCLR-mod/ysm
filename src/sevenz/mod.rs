@@ -10,7 +10,7 @@ pub use aes256sha256::*;
 extern crate filetime_creation as ft;
 pub(crate) mod archive;
 mod bcj;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any())]
 mod de_funcs;
 pub(crate) mod decoders;
 mod delta;
@@ -27,7 +27,7 @@ mod reader;
 #[cfg(feature = "compress")]
 mod writer;
 pub use archive::*;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any())]
 pub use de_funcs::*;
 #[cfg(feature = "compress")]
 pub use en_funcs::*;
