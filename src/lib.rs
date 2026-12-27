@@ -29,7 +29,7 @@ mod sources;
 use mod_api::{
     ClientHost, ClientTickPreEvent, ConfigPath, DataFileImport,
     DynamicTextureError, Flow, GuiEntity, GuiEntityLook, GuiEntityView, Hooks, Identifier,
-    KeyRegistration, Registrar, RegistrationContext, RenderPlayerPreEvent,
+    KeyRegistration, Registrar, RegistrationContext, RenderHandEvent, RenderPlayerPreEvent,
     ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
     ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
     ScreenRenderPostEvent, SettingSpec, Text,
@@ -171,9 +171,9 @@ const PREVIEW_ID: &str = "ysm:preview/selected";
 const PREVIEW_W: u32 = 128;
 const PREVIEW_H: u32 = 160;
 
-/// (Re)rasters the selected model into the GUI atlas for the menu's preview.
-/// Called from the tick while the menu is open; the raster runs once per
-/// selection change, never per frame.
+/// (Re)rasters the selected model into the GUI atlas for the menu's animated
+/// preview. Called from the tick while the menu is open (20 Hz, never per
+/// render frame), advancing the model's animation each tick.
 fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
     // What the preview should show right now.
     let wanted = with_state(|state| {
@@ -202,19 +202,12 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
         return;
     };
 
-    // Unchanged selection: nothing to do.
-    let already = with_state(|state| {
-        state
-            .preview_uploaded
-            .as_ref()
-            .is_some_and(|(id, texture, ..)| id == &model_id && *texture == texture_index)
-    });
-    if already {
-        return;
-    }
-
-    // Raster under the lock (pure CPU on the model's own data), then hand the
-    // pixels to the host with the lock released.
+    // Raster the current animation frame under the lock (pure CPU on the
+    // model's own data), then hand the pixels to the host with the lock
+    // released. Called once per client tick while the menu is open, so the
+    // picker's preview animates like the world model.
+    let pose = with_state(|state| render_ext::player_pose(&*host, state));
+    let now = host.millis() as f64;
     let (pixels, width, height) = with_state(|state| {
         let index = state
             .models
@@ -228,8 +221,29 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
             .rgba
             .as_ref()
             .map(|rgba| (rgba.as_slice(), texture.width, texture.height));
+        let entry = &state.models[index];
+        let memory = state.anims.entry(2).or_default();
+        let values = render::base_vars(&pose, pose.age - memory.start);
+        let mut vars = crate::molang::Vars::new(&values);
+        let animation = render::choose(
+            &entry.anims,
+            &entry.controllers,
+            memory,
+            &pose,
+            &mut vars,
+            now,
+        );
+        let mut physics = crate::physics::PhysicsBank::default();
         (
-            preview::render(&state.models[index].geo, rgba, PREVIEW_W, PREVIEW_H),
+            preview::render(
+                &entry.geo,
+                animation,
+                &pose,
+                &mut physics,
+                rgba,
+                PREVIEW_W,
+                PREVIEW_H,
+            ),
             PREVIEW_W,
             PREVIEW_H,
         )
@@ -814,9 +828,10 @@ impl Hooks for Ysm {
             let fired = with_state(|s| s.pose_debug.is_some());
             log::info!("ysm tick: alive, render_hook_fired={fired}");
         }
-        // The menu's model preview: (re)raster the selected model into the GUI
-        // atlas when the menu is open and the selection moved, free it when the
-        // menu closes. All the work runs here — in the tick, never per frame.
+        // The menu's model preview: (re)raster the selected model's current
+        // animation frame into the GUI atlas while the menu is open, free it
+        // when the menu closes. All the work runs here — in the tick, never
+        // per render frame.
         if CLOSE_REQUIRED.swap(false, Ordering::Relaxed) {
             host.mod_screen_close(MOD);
         }
@@ -932,9 +947,17 @@ impl Hooks for Ysm {
         events::on_event(host, event.name, event.payload, event.response);
     }
 
+    fn render_hand(&self, host: &dyn ClientHost, event: &mut RenderHandEvent<'_, '_>) -> Flow {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut() {
+            render_ext::background(host, event, state);
+        }
+        Flow::Continue
+    }
+
     fn render_arm(&self, host: &dyn ClientHost, event: &mut mod_api::RenderArmEvent<'_>) -> Flow {
-        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = guard.as_ref() {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut() {
             render_ext::arm(host, event, state);
             if event.cancelled { return Flow::Cancel; }
         }

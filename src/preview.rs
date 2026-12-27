@@ -1,46 +1,33 @@
-//! The model picker's in-menu preview: a software render of the selected
-//! model into the GUI atlas through a dynamic texture.
+//! The model picker's and top-left HUD's animated preview: a software render
+//! of the selected model into the GUI atlas through a dynamic texture.
 //!
 //! The mod draws the preview itself because `GuiEntityView` renders the local
 //! player entity — the vanilla skin — and the world-side `render_player_pre`
-//! hook never fires for screen previews. One raster pass per selection (not
-//! per frame) keeps the cost off the frame path: rest-pose bones, orthographic
-//! front-quarter view, painter-sorted textured quads, one Lambert term.
+//! hook never fires for screen previews. Every tick while the menu is open the
+//! current animation's bone matrices are rasterised (orthographic front-quarter
+//! view, painter-sorted textured quads, one Lambert term) so the preview moves.
 
+use crate::anim::Animation;
 use crate::geo::Model;
 use crate::math::Affine;
+use crate::physics::PhysicsBank;
+use crate::render::{self, PoseInput};
 
 /// Renders `model` with `rgba` (tex_w × tex_h, row by row from the top left)
-/// into an `out_w × out_h` RGBA buffer: a static front-quarter view of the
-/// rest pose. Quads sample their rectangle from the texture and shade by a
-/// fixed light; quads without a texture come out warm gray.
+/// into an `out_w × out_h` RGBA buffer: an animated front-quarter view at the
+/// current animation tick. Quads sample their rectangle from the texture and
+/// shade by a fixed light; quads without a texture come out warm gray.
 pub fn render(
     model: &Model,
+    animation: Option<(&Animation, f64)>,
+    pose: &PoseInput,
+    physics: &mut PhysicsBank,
     rgba: Option<(&[u8], u32, u32)>,
     out_w: u32,
     out_h: u32,
 ) -> Vec<u8> {
-    // Rest-pose world matrices, the same walk the world hook runs without
-    // animation.
-    let mut world = vec![Affine::IDENTITY; model.bones.len()];
-    let mut stack: Vec<usize> = model.roots.clone();
-    while let Some(index) = stack.pop() {
-        let bone = &model.bones[index];
-        let mut local = Affine::translate(0.0, 0.0, 0.0);
-        let pivot = bone.pivot;
-        local = local.mul(&Affine::translate(pivot[0], pivot[1], pivot[2]));
-        local = local.mul(&Affine::rotate_z(bone.rotation[2]));
-        local = local.mul(&Affine::rotate_y(bone.rotation[1]));
-        local = local.mul(&Affine::rotate_x(bone.rotation[0]));
-        local = local.mul(&Affine::translate(-pivot[0], -pivot[1], -pivot[2]));
-        world[index] = match bone.parent {
-            Some(parent) => world[parent].mul(&local),
-            None => local,
-        };
-        for &child in &bone.children {
-            stack.push(child);
-        }
-    }
+    // The same bone matrices as world rendering, so the preview animates.
+    let (world, _) = render::bone_matrices(model, animation, pose, physics);
 
     // Gather the view-space quads: (corner xy in view units, view z, uv rect).
     struct ViewQuad {

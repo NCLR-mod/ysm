@@ -148,24 +148,39 @@ fn collect_cues(
     }
 }
 
-/// Draws the model with the chosen texture sprites (normal and, for mirrored faces, the
-/// horizontally flipped copy) into `draw`'s entity frame, and returns animation cues.
-pub fn draw(
+/// Top-level bones whose name matches `names` (lowercase; substring when
+/// `contains` is true, exact otherwise). YSM's `Background`, `LeftArm` and
+/// `RightArm` special bones are top-level bones.
+pub fn root_indices(model: &Model, names: &[&str], contains: bool) -> Vec<usize> {
+    model
+        .roots
+        .iter()
+        .copied()
+        .filter(|&index| {
+            let name = model.bones[index].name.to_ascii_lowercase();
+            names
+                .iter()
+                .any(|want| if contains { name.contains(want) } else { name == *want })
+        })
+        .collect()
+}
+
+/// Maps a model-space point into the entity frame used by `draw`'s quad calls.
+pub fn frame_point(model: &Model, p: [f32; 3]) -> [f32; 3] {
+    let (ws, hs) = (model.width_scale, model.height_scale);
+    [-p[0] * ws, p[1] * hs + 0.01, -p[2] * ws]
+}
+
+/// Computes every bone's world matrix for `animation` at its tick, stepping
+/// `physics` once for this frame. Shared by world rendering, first-person
+/// overlays and the animated menu preview.
+pub fn bone_matrices(
     model: &Model,
     animation: Option<(&Animation, f64)>,
     pose: &PoseInput,
-    sprite: &str,
-    mirror_sprite: Option<&str>,
     physics: &mut PhysicsBank,
-    draw: &mut dyn BlockEntityDrawContext,
-) -> Vec<Cue> {
+) -> (Vec<Affine>, f64) {
     let tick = animation.map_or(0.0, |(_, tick)| tick);
-    let mut cues = Vec::new();
-    if let Some((anim, _)) = animation {
-        collect_cues(anim, "sound", &anim.sound_effects, 0.0, tick, &mut cues);
-        collect_cues(anim, "particle", &anim.particle_effects, 0.0, tick, &mut cues);
-    }
-
     let values = base_vars(pose, tick);
     let mut vars = Vars::new(&values);
     if !physics.is_empty() {
@@ -219,16 +234,32 @@ pub fn draw(
             stack.push(child);
         }
     }
+    (world, tick)
+}
 
-    let (ws, hs) = (model.width_scale, model.height_scale);
-    let to_frame = |p: [f32; 3]| -> [f32; 3] {
-        let x = p[0] * ws;
-        let y = p[1] * hs + 0.01;
-        let z = p[2] * ws;
-        [-x, y, -z]
-    };
+/// Draws the model's quads using precomputed `world` matrices. `subtree`
+/// restricts drawing to the given top-level bones and all their descendants.
+pub fn draw_world(
+    model: &Model,
+    world: &[Affine],
+    sprite: &str,
+    mirror_sprite: Option<&str>,
+    draw: &mut dyn BlockEntityDrawContext,
+    subtree: Option<&[usize]>,
+) {
+    let allowed = subtree.map(|roots| {
+        let mut allow = vec![false; model.bones.len()];
+        let mut stack = roots.to_vec();
+        while let Some(index) = stack.pop() {
+            if index < allow.len() && !allow[index] {
+                allow[index] = true;
+                stack.extend_from_slice(&model.bones[index].children);
+            }
+        }
+        allow
+    });
     for (index, bone) in model.bones.iter().enumerate() {
-        if bone.never_render {
+        if bone.never_render || allowed.as_ref().is_some_and(|a| !a[index]) {
             continue;
         }
         for cube in &bone.cubes {
@@ -240,7 +271,9 @@ pub fn draw(
                 .mul(&Affine::translate(-pivot[0], -pivot[1], -pivot[2]));
             let matrix = world[index].mul(&cube_matrix);
             for quad in &cube.quads {
-                let corners = quad.corners.map(|corner| to_frame(matrix.point(corner)));
+                let corners = quad
+                    .corners
+                    .map(|corner| frame_point(model, matrix.point(corner)));
                 let ordered = [corners[1], corners[2], corners[3], corners[0]];
                 let uv = [
                     quad.uv[0] * 16.0,
@@ -257,7 +290,44 @@ pub fn draw(
             }
         }
     }
+}
+
+/// Draws the model (or a subtree of it) with the chosen sprites and returns
+/// animation cues.
+pub fn draw_bones(
+    model: &Model,
+    animation: Option<(&Animation, f64)>,
+    pose: &PoseInput,
+    sprite: &str,
+    mirror_sprite: Option<&str>,
+    physics: &mut PhysicsBank,
+    draw: &mut dyn BlockEntityDrawContext,
+    subtree: Option<&[usize]>,
+) -> Vec<Cue> {
+    let tick = animation.map_or(0.0, |(_, tick)| tick);
+    let mut cues = Vec::new();
+    if let Some((anim, _)) = animation {
+        collect_cues(anim, "sound", &anim.sound_effects, 0.0, tick, &mut cues);
+        collect_cues(anim, "particle", &anim.particle_effects, 0.0, tick, &mut cues);
+    }
+    let (world, _) = bone_matrices(model, animation, pose, physics);
+    draw_world(model, &world, sprite, mirror_sprite, draw, subtree);
     cues
+}
+
+/// Draws the whole model with the chosen texture sprites (normal and, for
+/// mirrored faces, the horizontally flipped copy) into `draw`'s entity frame,
+/// and returns animation cues.
+pub fn draw(
+    model: &Model,
+    animation: Option<(&Animation, f64)>,
+    pose: &PoseInput,
+    sprite: &str,
+    mirror_sprite: Option<&str>,
+    physics: &mut PhysicsBank,
+    draw: &mut dyn BlockEntityDrawContext,
+) -> Vec<Cue> {
+    draw_bones(model, animation, pose, sprite, mirror_sprite, physics, draw, None)
 }
 
 /// Evaluates a Molang condition against a frame's base variables.
