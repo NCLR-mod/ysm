@@ -162,9 +162,15 @@ pub fn sprite_id(model_id: &str, texture_name: &str) -> String {
     )
 }
 
-/// Decodes an embedded image (PNG, WebP or JPEG) to RGBA8 pixels, row by row
-/// from the top left.
+/// Decodes an embedded image (PNG, WebP, JPEG or AVIF) to RGBA8 pixels, row
+/// by row from the top left.
 pub fn decode_image(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.len() > 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(&bytes[8..12], b"avif" | b"avis" | b"mif1" | b"msf1")
+    {
+        return crate::avif::decode_avif(bytes);
+    }
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
         let pixels = decoder.decode().map_err(|e| format!("jpeg: {e}"))?;

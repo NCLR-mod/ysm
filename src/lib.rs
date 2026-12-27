@@ -7,6 +7,7 @@
 //! "Import .ysm" button that asks the launcher for its native file picker
 //! (`ClientHost::pick_data_files`).
 mod anim;
+mod avif;
 mod controller;
 mod events;
 mod physics;
