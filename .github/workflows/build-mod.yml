@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   build:
+    if: github.repository != 'NCLR-mod/.github'
     runs-on: macos-15
     timeout-minutes: 180
     steps:
@@ -61,19 +62,23 @@ jobs:
           HORIZON_DIR: ${{ runner.temp }}/horizon
         run: |
           set -euxo pipefail
-          MOD_ID="$(sed -n 's/^id = "\(.*\)".*/\1/p' horizon-mod.toml | head -n 1)"
-          MOD_VERSION="$(sed -n 's/^version = "\(.*\)".*/\1/p' horizon-mod.toml | head -n 1)"
+          # Tolerate a UTF-8 BOM at the start of horizon-mod.toml.
+          MOD_ID="$(sed -n 's/^[^a-zA-Z]*id = "\([^"]*\)".*/\1/p' horizon-mod.toml | head -n 1)"
+          MOD_VERSION="$(sed -n 's/^[^a-zA-Z]*version = "\([^"]*\)".*/\1/p' horizon-mod.toml | head -n 1)"
           test -n "$MOD_ID" && test -n "$MOD_VERSION"
 
-          # The source Cargo.toml points at the maintainer's local engine tree;
-          # redirect it to the prepared Horizon tree on this runner.
+          # Every mod may point horizon-* path dependencies at its author's local
+          # or relative engine tree; redirect all of them to this runner's
+          # prepared Horizon tree before building.
           STAGE="$HORIZON_DIR/build-mods/$MOD_ID"
           rm -rf "$STAGE"
           mkdir -p "$STAGE"
           cp -R . "$STAGE/"
           rm -rf "$STAGE/.git" "$STAGE/target" "$STAGE/mod.wasm" "$STAGE/.github"
           find "$STAGE" -name '*.hmod' -delete
-          sed -i '' "s|/Users/tiaolou/horizon/crates/|$HORIZON_DIR/crates/|g" "$STAGE/Cargo.toml"
+          sed -i '' -E \
+            "s|^([[:space:]]*)(horizon-[a-zA-Z0-9_-]+)([[:space:]]*=[[:space:]]*\{[^}]*)path[[:space:]]*=[[:space:]]*\"[^\"]*\"|\1\2\3path = \"$HORIZON_DIR/crates/\2\"|" \
+            "$STAGE/Cargo.toml"
 
           cd "$STAGE"
           PATH="$HORIZON_DIR/target/fast:$PATH" \
