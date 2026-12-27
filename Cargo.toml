@@ -34,6 +34,6 @@ default = ["global-dir"]
 global-dir = []
 
 [package.metadata.horizon]
-sdk = "69ab572dbd1bf2f2924a424f791014e09d9d0b50"
+sdk = "2da1c007d805b4090fc10812762944a3d1a59667"
 
 [workspace]
