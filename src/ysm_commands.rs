@@ -17,6 +17,7 @@ pub trait CommandState {
     fn reset_physics(&mut self);
     fn debug(&self) -> bool;
     fn set_debug(&mut self, value: bool);
+    fn physics_frames(&self) -> &[String];
 }
 
 pub fn register(event: &mut RegisterClientCommandsEvent<'_>) {
@@ -25,6 +26,7 @@ pub fn register(event: &mut RegisterClientCommandsEvent<'_>) {
         "ysm export <model:word>",
         "ysm select <model:word>",
         "ysm molang <expr:text>",
+        "ysm physics",
     ] {
         event.commands.push(Command::new(usage));
     }
@@ -45,6 +47,22 @@ pub fn run(host: &mut dyn ClientHost, state: &mut dyn CommandState, line: &str) 
     let mode = parts.next().unwrap_or("info").to_ascii_lowercase();
     let arg = parts.next().unwrap_or("").trim();
     match mode.as_str() {
+        "physics" => {
+            let frames = state.physics_frames();
+            if frames.is_empty() {
+                say(host, "no physics frames; enable 'Physics record' in the model menu (S tab)");
+                return true;
+            }
+            if let Ok(path) = mod_api::ConfigPath::new("physics/latest.jsonl") {
+                let content = frames.join("\n") + "\n";
+                if host.data_files().write(&path, content.as_bytes()).is_ok() {
+                    say(host, format!("exported {} physics frames -> physics/latest.jsonl", frames.len()));
+                } else {
+                    say(host, "cannot write physics/latest.jsonl");
+                }
+            }
+            return true;
+        }
         "export" => {
             if arg.is_empty() {
                 say(host, "usage: /ysm export <model>");

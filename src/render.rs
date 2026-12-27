@@ -338,5 +338,5 @@ pub fn eval_condition(expr: &str, pose: &PoseInput, tick: f64) -> bool {
         .replace("q.", "query.")
         .replace("v.", "variable.")
         .replace("c.", "ctrl.");
-    molang::parse(&normalized).is_ok_and(|p| p.eval(&mut vars) != 0.0)
+    molang::parse_cached(&normalized).is_ok_and(|p| p.eval(&mut vars) != 0.0)
 }

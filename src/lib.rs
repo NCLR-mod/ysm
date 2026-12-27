@@ -11,6 +11,8 @@ mod controller;
 mod events;
 mod physics;
 mod render_ext;
+mod sound;
+mod storage;
 mod ysm_commands;
 mod binary;
 mod city;
@@ -92,6 +94,18 @@ struct State {
     star_only: bool,
     stars: Vec<String>,
     widgets: Option<ScreenWidgets>,
+    /// Versioned preferences: per-feature toggles and animation override.
+    settings: HashMap<String, bool>,
+    anim_override: Option<String>,
+    /// Two-pool cache occupancy and the last maintenance timestamp.
+    cache_stats: storage::CacheStats,
+    last_cache_sweep: u64,
+    /// Active menu tab: 0 models, 1 settings, 2 animation roulette, 3 debug.
+    tab: u8,
+    roulette_index: usize,
+    /// Recorded physics snapshots (one JSON line per sample) for offline review.
+    physics_frames: Vec<String>,
+    last_physics_record: u64,
 }
 
 /// The screen's widget group plus the ids this screen cares about, rebuilt
@@ -127,6 +141,7 @@ impl ysm_commands::CommandState for State {
     }
     fn debug(&self) -> bool { DEBUG.load(Ordering::Relaxed) }
     fn set_debug(&mut self, value: bool) { DEBUG.store(value, Ordering::Relaxed); }
+    fn physics_frames(&self) -> &[String] { &self.physics_frames }
 }
 
 static DEBUG: AtomicBool = AtomicBool::new(false);
@@ -154,8 +169,53 @@ impl Default for State {
             star_only: false,
             stars: Vec::new(),
             widgets: None,
+            settings: HashMap::new(),
+            anim_override: None,
+            cache_stats: storage::CacheStats::default(),
+            last_cache_sweep: 0,
+            tab: 0,
+            roulette_index: 0,
+            physics_frames: Vec::new(),
+            last_physics_record: 0,
         }
     }
+}
+
+/// Reads a boolean setting from versioned preferences, falling back to the
+/// engine setting or `default`.
+fn pref_bool(state: &State, host: &dyn ClientHost, key: &str, default: bool) -> bool {
+    state
+        .settings
+        .get(key)
+        .copied()
+        .or_else(|| host.setting_bool(key))
+        .unwrap_or(default)
+}
+
+/// Picks the animation for a frame, honouring the roulette's manual override
+/// when the model has that animation.
+fn choose_with_override<'a>(
+    entry: &'a model::ModelEntry,
+    memory: &mut render::AnimMemory,
+    pose: &render::PoseInput,
+    vars: &mut crate::molang::Vars<'_>,
+    now: f64,
+    override_name: Option<&str>,
+) -> Option<(&'a crate::anim::Animation, f64)> {
+    if let Some(anim) = override_name.and_then(|name| entry.anims.get(name)) {
+        if memory.name != anim.name {
+            memory.name = anim.name.clone();
+            memory.start = pose.age;
+        }
+        let mut tick = (pose.age - memory.start).max(0.0);
+        if anim.looping && anim.length > 0.0 {
+            tick %= anim.length;
+        } else if tick > anim.length {
+            tick = anim.length;
+        }
+        return Some((anim, tick));
+    }
+    render::choose(&entry.anims, &entry.controllers, memory, pose, vars, now)
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -225,13 +285,13 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
         let memory = state.anims.entry(2).or_default();
         let values = render::base_vars(&pose, pose.age - memory.start);
         let mut vars = crate::molang::Vars::new(&values);
-        let animation = render::choose(
-            &entry.anims,
-            &entry.controllers,
+        let animation = choose_with_override(
+            entry,
             memory,
             &pose,
             &mut vars,
             now,
+            state.anim_override.as_deref(),
         );
         let mut physics = crate::physics::PhysicsBank::default();
         (
@@ -289,55 +349,19 @@ fn data_path(name: &str) -> Option<ConfigPath> {
     ConfigPath::new(name).ok()
 }
 
-fn load_selection(host: &dyn ClientHost) -> (Option<String>, usize, Vec<String>) {
-    let Some(path) = data_path(SELECTION_FILE) else {
-        return (None, 0, Vec::new());
-    };
-    let Ok(bytes) = host.data_files().read(&path) else {
-        return (None, 0, Vec::new());
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return (None, 0, Vec::new());
-    };
-    let model = value
-        .get("model")
-        .and_then(serde_json::Value::as_str)
-        .map(|id| {
-            if id.contains('/') {
-                id.to_owned()
-            } else {
-                format!("local/{id}")
-            }
-        });
-    let texture = value
-        .get("texture")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0) as usize;
-    let stars = value
-        .get("stars")
-        .and_then(serde_json::Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    (model, texture, stars)
+fn load_selection(host: &dyn ClientHost) -> storage::Preferences {
+    storage::Preferences::load(host)
 }
 
 fn save_selection(host: &dyn ClientHost, state: &State) {
-    let Some(path) = data_path(SELECTION_FILE) else {
-        return;
+    let prefs = storage::Preferences {
+        model: state.selected.clone(),
+        texture: state.texture_index,
+        stars: state.stars.clone(),
+        settings: state.settings.clone(),
+        anim_override: state.anim_override.clone(),
     };
-    let value = serde_json::json!({
-        "model": state.selected,
-        "texture": state.texture_index,
-        "stars": state.stars,
-    });
-    if let Err(error) = host.data_files().write(&path, value.to_string().as_bytes()) {
-        log::warn!("ysm: cannot save selection: {error:?}");
-    }
+    prefs.save(host);
 }
 
 /// Queues `.ysm` files not seen yet (or changed since) for parsing.
@@ -594,6 +618,8 @@ struct Rects {
     prev: [f32; 4],
     next: [f32; 4],
     vanilla: [f32; 4],
+    /// Bottom tab strip: models, settings, animation roulette, debug.
+    tabs: [[f32; 4]; 4],
 }
 
 fn rects(at: &Layout) -> Rects {
@@ -609,6 +635,115 @@ fn rects(at: &Layout) -> Rects {
         prev: [x + 198.0 * UI_SCALE, y + 215.0 * UI_SCALE, 52.0 * UI_SCALE, 14.0 * UI_SCALE],
         next: [x + 308.0 * UI_SCALE, y + 215.0 * UI_SCALE, 52.0 * UI_SCALE, 14.0 * UI_SCALE],
         vanilla: [x + 5.0 * UI_SCALE, y + 215.0 * UI_SCALE, 79.0 * UI_SCALE, 14.0 * UI_SCALE],
+        tabs: [
+            [x + 152.0 * UI_SCALE, y + 226.0 * UI_SCALE, 24.0 * UI_SCALE, 14.0 * UI_SCALE],
+            [x + 178.0 * UI_SCALE, y + 226.0 * UI_SCALE, 24.0 * UI_SCALE, 14.0 * UI_SCALE],
+            [x + 204.0 * UI_SCALE, y + 226.0 * UI_SCALE, 24.0 * UI_SCALE, 14.0 * UI_SCALE],
+            [x + 230.0 * UI_SCALE, y + 226.0 * UI_SCALE, 24.0 * UI_SCALE, 14.0 * UI_SCALE],
+        ],
+    }
+}
+
+/// Rect of row `index` in the right-hand tab content area.
+fn row_rect(at: &Layout, index: usize) -> [f32; 4] {
+    [
+        at.x + 143.0 * UI_SCALE,
+        at.y + (28.0 + index as f32 * 24.0) * UI_SCALE,
+        277.0 * UI_SCALE,
+        20.0 * UI_SCALE,
+    ]
+}
+
+/// Feature toggle rows shown on the settings tab.
+const SETTING_KEYS: [(&str, &str); 7] = [
+    ("enabled", "Model"),
+    ("hud", "Top-left model"),
+    ("arms", "First-person arms"),
+    ("sound", "Cue sounds"),
+    ("physics", "Physics"),
+    ("physics_rec", "Physics record"),
+    ("debug", "Debug tracker"),
+];
+
+/// Debug tracker lines for the debug tab.
+fn debug_lines(state: &State, _host: &dyn ClientHost) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!("models={} active={:?}", state.models.len(), state.selected));
+    lines.push(format!(
+        "cache hot={} cold={} swept={}",
+        state.cache_stats.hot, state.cache_stats.cold, state.cache_stats.swept
+    ));
+    lines.push(format!("anim_override={:?}", state.anim_override));
+    if let Some((age, walk, ground, anim, tick)) = state.pose_debug.as_ref() {
+        lines.push(format!("pose age={age:.1} walk={walk:.2} g={ground}"));
+        lines.push(format!("anim={anim} tick={tick:.1}"));
+    }
+    lines.push(format!("pose_history={}", state.pose_history.len()));
+    lines.push(format!("physics_frames={}", state.physics_frames.len()));
+    lines
+}
+
+/// Draws the settings, animation roulette or debug tab in the right-hand area.
+fn draw_tab_content(
+    draw: &mut dyn mod_api::DrawContext,
+    host: &dyn ClientHost,
+    state: &State,
+    at: &Layout,
+    mouse: [f32; 2],
+) {
+    let content = [
+        at.x + 143.0 * UI_SCALE,
+        at.y + 25.0 * UI_SCALE,
+        277.0 * UI_SCALE,
+        187.0 * UI_SCALE,
+    ];
+    draw.fill(content, BG);
+    match state.tab {
+        1 => {
+            for (index, (key, label)) in SETTING_KEYS.iter().enumerate() {
+                let rect = row_rect(at, index);
+                let on = pref_bool(state, host, key, true);
+                flat_button(
+                    draw,
+                    rect,
+                    &format!("{label}: {}", if on { "ON" } else { "OFF" }),
+                    inside(rect, mouse),
+                    on,
+                );
+            }
+        }
+        2 => {
+            let entry = state
+                .selected
+                .as_deref()
+                .and_then(|id| state.models.iter().find(|m| m.id == id));
+            let mut names: Vec<&str> = entry
+                .map(|e| e.anims.animations.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            names.sort();
+            let mut rows = vec!["Auto (controller)".to_owned()];
+            rows.extend(names.into_iter().take(7).map(str::to_owned));
+            for (index, name) in rows.iter().enumerate() {
+                let rect = row_rect(at, index);
+                let active = if index == 0 {
+                    state.anim_override.is_none()
+                } else {
+                    state.anim_override.as_deref() == Some(name.as_str())
+                };
+                flat_button(draw, rect, name, inside(rect, mouse), active);
+            }
+        }
+        3 => {
+            for (index, line) in debug_lines(state, host).iter().enumerate() {
+                draw.text(
+                    line,
+                    [content[0] + 4.0 * UI_SCALE, content[1] + (6.0 + index as f32 * 14.0) * UI_SCALE],
+                    CREAM,
+                    false,
+                );
+            }
+        }
+        _ => {}
     }
 }
 
@@ -840,6 +975,14 @@ impl Hooks for Ysm {
         } else if with_state(|state| state.preview_uploaded.take().is_some()) {
             let _ = host.free_dynamic_texture(&Identifier::parse("ysm:preview/selected").unwrap());
         }
+        // Two-pool cache sweep, bounded to one small batch every 10 seconds.
+        if now.saturating_sub(with_state(|state| state.last_cache_sweep)) >= 10_000 {
+            let stats = storage::maintain(&*host, now);
+            with_state(|state| {
+                state.last_cache_sweep = now;
+                state.cache_stats = stats;
+            });
+        }
         if let Some((model, texture)) = events::take_selection_request() {
             with_state(|state| {
                 if state.models.iter().any(|m| m.id == model) {
@@ -863,10 +1006,12 @@ impl Hooks for Ysm {
         let job = with_state(|state| {
             if !state.loaded {
                 state.loaded = true;
-                let (selected, texture, stars) = load_selection(&*host);
-                state.selected = selected;
-                state.texture_index = texture;
-                state.stars = stars;
+                let prefs = load_selection(&*host);
+                state.selected = prefs.model;
+                state.texture_index = prefs.texture;
+                state.stars = prefs.stars;
+                state.settings = prefs.settings;
+                state.anim_override = prefs.anim_override;
                 let files = sources::scan(&*host);
                 queue_files(state, files);
             }
@@ -877,6 +1022,9 @@ impl Hooks for Ysm {
             let id = sources::model_id_of(&name);
             let outcome = sources::read(&*host, &name)
                 .and_then(|bytes| sources::load(&*host, &name, &bytes));
+            if outcome.is_ok() {
+                storage::touch(&*host, &name, now);
+            }
             with_state(|state| match outcome {
                 Ok(entry) => {
                     log::info!(
@@ -944,6 +1092,49 @@ impl Hooks for Ysm {
     }
 
     fn mod_event(&self, host: &dyn ClientHost, event: &mut mod_api::ModEventEvent<'_>) {
+        match event.name {
+            events::STATUS => {
+                let status = with_state(|state| {
+                    serde_json::json!({
+                        "model": state.selected,
+                        "animation": state.anim_override,
+                        "cache": {
+                            "hot": state.cache_stats.hot,
+                            "cold": state.cache_stats.cold,
+                            "swept": state.cache_stats.swept,
+                        },
+                    })
+                    .to_string()
+                });
+                *event.response = status;
+            }
+            events::SET_ANIMATION => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.payload) {
+                    let anim = value
+                        .get("animation")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    with_state(|state| {
+                        state.anim_override = anim;
+                        state.dirty = true;
+                    });
+                    *event.response = "{\"cancel\":false}".into();
+                } else {
+                    *event.response = "{\"cancel\":true}".into();
+                }
+            }
+            events::PLAY_SOUND => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.payload)
+                    && let Some(effect) = value.get("effect").and_then(serde_json::Value::as_str)
+                    && with_state(|state| pref_bool(state, host, "sound", true))
+                {
+                    crate::sound::play(host, effect, host.millis());
+                }
+                *event.response = "{\"cancel\":false}".into();
+            }
+            _ => {}
+        }
         events::on_event(host, event.name, event.payload, event.response);
     }
 
@@ -990,7 +1181,7 @@ impl Hooks for Ysm {
         host: &dyn ClientHost,
         event: &mut RenderPlayerPreEvent<'_>,
     ) -> Flow {
-        if !enabled(host) {
+        if !with_state(|state| pref_bool(state, host, "enabled", true)) {
             return Flow::Continue;
         }
         let player = event.player;
@@ -1031,7 +1222,7 @@ impl Hooks for Ysm {
         let now = host.millis();
         let values = render::base_vars(&pose, pose.age - memory.start);
         let mut vars = crate::molang::Vars::new(&values);
-        let animation = render::choose(&entry.anims, &entry.controllers, memory, &pose, &mut vars, now as f64);
+        let animation = choose_with_override(entry, memory, &pose, &mut vars, now as f64, state.anim_override.as_deref());
         state.pose_debug = Some((
             pose.age,
             pose.walk_speed,
@@ -1062,7 +1253,28 @@ impl Hooks for Ysm {
             &mut *event.draw,
         );
         memory.last_tick = animation.map_or(0.0, |(_, tick)| tick);
+        let record = state
+            .settings
+            .get("physics_rec")
+            .copied()
+            .or_else(|| host.setting_bool("physics_rec"))
+            .unwrap_or(false);
+        if record
+            && now.saturating_sub(state.last_physics_record) >= 250
+            && !memory.physics.is_empty()
+        {
+            state.last_physics_record = now;
+            if let Ok(line) = serde_json::to_string(&memory.physics.snapshot(pose.age)) {
+                state.physics_frames.push(line);
+                if state.physics_frames.len() > 64 {
+                    state.physics_frames.remove(0);
+                }
+            }
+        }
         for (kind, effect) in cues {
+            if kind == "sound" && pref_bool(state, host, "sound", true) {
+                crate::sound::play(host, &effect, now);
+            }
             events::emit(
                 host,
                 events::CUE,
@@ -1243,44 +1455,48 @@ impl Hooks for Ysm {
             draw.text("I", [areas.import[0] + 6.0 * UI_SCALE, areas.import[1] + 5.0 * UI_SCALE], CREAM, false);
         }
 
-        // The model cards: 2 rows of 5, dark blocks with a cream hover border.
-        let first = state.page * CARDS_VISIBLE;
-        for index in 0..CARDS_VISIBLE {
-            let Some(model_index) = listed.get(first + index) else {
-                break;
-            };
-            let entry = &state.models[*model_index];
-            let rect = at.card(index);
-            let is_selected = state.selected.as_deref() == Some(entry.id.as_str());
-            draw.fill(rect, if is_selected { CARD_SELECTED } else { CARD_BG });
-            if inside(rect, mouse) {
-                cream_border(draw, rect);
-            }
-            let lines = wrap_lines(draw, &entry.display, 45.0 * UI_SCALE, 2);
-            if lines.len() > 1 {
-                for (row, line) in lines.iter().enumerate() {
-                    let line_width = draw.text_width(line);
+        if state.tab == 0 {
+            // The model cards: 2 rows of 5, dark blocks with a cream hover border.
+            let first = state.page * CARDS_VISIBLE;
+            for index in 0..CARDS_VISIBLE {
+                let Some(model_index) = listed.get(first + index) else {
+                    break;
+                };
+                let entry = &state.models[*model_index];
+                let rect = at.card(index);
+                let is_selected = state.selected.as_deref() == Some(entry.id.as_str());
+                draw.fill(rect, if is_selected { CARD_SELECTED } else { CARD_BG });
+                if inside(rect, mouse) {
+                    cream_border(draw, rect);
+                }
+                let lines = wrap_lines(draw, &entry.display, 45.0 * UI_SCALE, 2);
+                if lines.len() > 1 {
+                    for (row, line) in lines.iter().enumerate() {
+                        let line_width = draw.text_width(line);
+                        draw.text(
+                            line,
+                            [rect[0] + (rect[2] - line_width) / 2.0, rect[1] + rect[3] - 19.0 * UI_SCALE + row as f32 * 9.0 * UI_SCALE],
+                            CREAM,
+                            false,
+                        );
+                    }
+                } else {
+                    let line_width = draw.text_width(&lines[0]);
                     draw.text(
-                        line,
-                        [rect[0] + (rect[2] - line_width) / 2.0, rect[1] + rect[3] - 19.0 * UI_SCALE + row as f32 * 9.0 * UI_SCALE],
+                        &lines[0],
+                        [rect[0] + (rect[2] - line_width) / 2.0, rect[1] + rect[3] - 15.0 * UI_SCALE],
                         CREAM,
                         false,
                     );
                 }
-            } else {
-                let line_width = draw.text_width(&lines[0]);
-                draw.text(
-                    &lines[0],
-                    [rect[0] + (rect[2] - line_width) / 2.0, rect[1] + rect[3] - 15.0 * UI_SCALE],
-                    CREAM,
-                    false,
-                );
             }
-        }
 
-        // The search field and page buttons (vanilla widgets).
-        if let Some(widgets) = state.widgets.as_mut() {
-            let _ = widgets.group.draw(draw, host, mouse);
+            // The search field and page buttons (vanilla widgets).
+            if let Some(widgets) = state.widgets.as_mut() {
+                let _ = widgets.group.draw(draw, host, mouse);
+            }
+        } else {
+            draw_tab_content(draw, host, state, &at, mouse);
         }
 
         // Page info and the debug line.
@@ -1337,6 +1553,11 @@ impl Hooks for Ysm {
             // windows, and then nobody can read the actual error.
             draw.text(status, [at.x + 143.0 * UI_SCALE, at.y + 180.0 * UI_SCALE], GRAY, false);
         }
+        // Bottom tab strip: models, settings, animation roulette, debug.
+        for (index, label) in ["M", "S", "A", "D"].iter().enumerate() {
+            let rect = areas.tabs[index];
+            flat_button(draw, rect, label, inside(rect, mouse), state.tab as usize == index);
+        }
     }
 
     fn screen_mouse_button_pressed_pre(
@@ -1354,6 +1575,61 @@ impl Hooks for Ysm {
         let consumed = with_state(|state| {
             let at = layout(screen_rect[2], screen_rect[3]);
             let areas = rects(&at);
+            // Tab strip takes priority over widget and grid clicks.
+            for (index, rect) in areas.tabs.iter().enumerate() {
+                if inside(*rect, mouse) {
+                    state.tab = index as u8;
+                    return true;
+                }
+            }
+            if state.tab != 0 {
+                let handled = match state.tab {
+                    1 => {
+                        let mut hit = false;
+                        for (index, (key, _)) in SETTING_KEYS.iter().enumerate() {
+                            if inside(row_rect(&at, index), mouse) {
+                                let current = pref_bool(state, host, key, true);
+                                state.settings.insert((*key).to_owned(), !current);
+                                state.dirty = true;
+                                hit = true;
+                                break;
+                            }
+                        }
+                        hit
+                    }
+                    2 => {
+                        let entry = state
+                            .selected
+                            .as_deref()
+                            .and_then(|id| state.models.iter().find(|m| m.id == id));
+                        let mut names: Vec<&str> = entry
+                            .map(|e| e.anims.animations.keys().map(String::as_str).collect())
+                            .unwrap_or_default();
+                        names.sort();
+                        let mut rows = vec![String::new()];
+                        rows.extend(names.into_iter().take(7).map(str::to_owned));
+                        let mut hit = false;
+                        for (index, name) in rows.iter().enumerate() {
+                            if inside(row_rect(&at, index), mouse) {
+                                state.anim_override = if name.is_empty() {
+                                    None
+                                } else {
+                                    Some(name.clone())
+                                };
+                                state.dirty = true;
+                                hit = true;
+                                break;
+                            }
+                        }
+                        hit
+                    }
+                    _ => false,
+                };
+                if handled {
+                    return true;
+                }
+                return inside(at.panel(), mouse);
+            }
             let (group, _search, prev, next) = ensure_widgets(host, state, screen_rect);
             let outcome = group.mouse_pressed(host, mouse, button, event.modifiers);
             if outcome.handled() {

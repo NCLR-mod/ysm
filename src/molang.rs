@@ -518,6 +518,30 @@ pub(crate) fn call(name: &str, args: &[f64]) -> f64 {
             let hi = arg(args, 1).floor();
             (random01() * (hi - lo) + lo).floor()
         }
+        "smooth_step" | "math.smooth_step" => {
+            let (edge0, edge1, x) = (arg(args, 0), arg(args, 1), arg(args, 2));
+            let span = edge1 - edge0;
+            if span.abs() < 1e-9 {
+                0.0
+            } else {
+                let t = ((x - edge0) / span).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            }
+        }
+        "sign" | "math.sign" => {
+            let v = arg(args, 0);
+            if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
+        }
+        "step" | "math.step" => {
+            if arg(args, 1) >= arg(args, 0) { 1.0 } else { 0.0 }
+        }
+        "sin_rad" | "math.sin_rad" => arg(args, 0).sin(),
+        "cos_rad" | "math.cos_rad" => arg(args, 0).cos(),
+        "tan_rad" | "math.tan_rad" => arg(args, 0).tan(),
+        "atan2_deg" | "math.atan2_deg" => arg(args, 0).atan2(arg(args, 1)) / std::f64::consts::PI * 180.0,
+        "sinh" | "math.sinh" => arg(args, 0).sinh(),
+        "cosh" | "math.cosh" => arg(args, 0).cosh(),
+        "tanh" | "math.tanh" => arg(args, 0).tanh(),
         _ => 0.0,
     }
 }
@@ -546,4 +570,25 @@ fn random01() -> f64 {
     state ^= state << 17;
     STATE.store(state, Ordering::Relaxed);
     (state >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Bounded expression cache: animations and controller transitions can reuse
+/// the parsed AST instead of re-tokenizing the same string every frame.
+pub fn parse_cached(text: &str) -> Result<Program, String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Program>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(mut map) = cache.lock() {
+        if let Some(program) = map.get(text) {
+            return Ok(program.clone());
+        }
+        let parsed = parse(text)?;
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert(text.to_owned(), parsed.clone());
+        return Ok(parsed);
+    }
+    parse(text)
 }

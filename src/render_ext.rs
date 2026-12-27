@@ -54,7 +54,21 @@ fn choose_animation<'a>(
     memory: &mut render::AnimMemory,
     pose: &PoseInput,
     now: f64,
+    override_name: Option<&str>,
 ) -> Option<(&'a crate::anim::Animation, f64)> {
+    if let Some(anim) = override_name.and_then(|name| entry.anims.get(name)) {
+        if memory.name != anim.name {
+            memory.name = anim.name.clone();
+            memory.start = pose.age;
+        }
+        let mut tick = (pose.age - memory.start).max(0.0);
+        if anim.looping && anim.length > 0.0 {
+            tick %= anim.length;
+        } else if tick > anim.length {
+            tick = anim.length;
+        }
+        return Some((anim, tick));
+    }
     let values = render::base_vars(pose, pose.age - memory.start);
     let mut vars = molang::Vars::new(&values);
     render::choose(&entry.anims, &entry.controllers, memory, pose, &mut vars, now)
@@ -71,7 +85,10 @@ pub fn background(
     event: &mut RenderHandEvent<'_, '_>,
     state: &mut crate::State,
 ) {
-    if !crate::enabled(host) || event.render.hand != Hand::Main {
+    if !crate::enabled(host)
+        || !crate::pref_bool(state, host, "hud", true)
+        || event.render.hand != Hand::Main
+    {
         return;
     }
     let Some(entry) = active(&state.models, &state.active) else { return };
@@ -79,7 +96,7 @@ pub fn background(
     let pose = player_pose(host, state);
     let now = host.millis() as f64;
     let memory = state.anims.entry(0).or_default();
-    let animation = choose_animation(entry, memory, &pose, now);
+    let animation = choose_animation(entry, memory, &pose, now, state.anim_override.as_deref());
     let mut physics = PhysicsBank::default();
 
     let mut bg = render::root_indices(&entry.geo, &["background"], false);
@@ -134,7 +151,7 @@ pub fn arm(
     event: &mut RenderArmEvent<'_>,
     state: &mut crate::State,
 ) {
-    if !crate::enabled(host) {
+    if !crate::enabled(host) || !crate::pref_bool(state, host, "arms", true) {
         return;
     }
     let Some(entry) = active(&state.models, &state.active) else { return };
@@ -151,7 +168,7 @@ pub fn arm(
     let pose = player_pose(host, state);
     let now = host.millis() as f64;
     let memory = state.anims.entry(1).or_default();
-    let animation = choose_animation(entry, memory, &pose, now);
+    let animation = choose_animation(entry, memory, &pose, now, state.anim_override.as_deref());
     let mut physics = PhysicsBank::default();
 
     let draw = &mut *event.draw;
@@ -195,7 +212,10 @@ pub fn first_person_body(
     event: &mut RenderFirstPersonBodyEvent<'_>,
     state: &crate::State,
 ) {
-    if crate::enabled(host) && active(&state.models, &state.active).is_some() {
+    if crate::enabled(host)
+        && crate::pref_bool(state, host, "body", true)
+        && active(&state.models, &state.active).is_some()
+    {
         event.body.show = true;
     }
 }

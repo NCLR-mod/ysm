@@ -57,7 +57,7 @@ fn normalize_condition(expr: &str) -> String {
 
 fn compile_condition(expr: &str) -> Option<molang::Program> {
     let normalized = normalize_condition(expr);
-    molang::parse(&normalized).ok()
+    molang::parse_cached(&normalized).ok()
 }
 
 fn strings(value: Option<&Value>) -> Vec<String> {
@@ -168,7 +168,7 @@ impl Runtime {
             for transition in &state.transitions {
                 let true_ = transition.program.as_ref().is_some_and(|p| p.eval(vars) != 0.0)
                     || transition.program.is_none()
-                        && molang::parse(&normalize_condition(&transition.condition))
+                        && molang::parse_cached(&normalize_condition(&transition.condition))
                             .is_ok_and(|p| p.eval(vars) != 0.0);
                 if true_ {
                     next = Some(&transition.to);
@@ -182,10 +182,10 @@ impl Runtime {
                 return (state.animations.clone(), 0.0);
             };
             for line in &state.on_exit {
-                let _ = molang::parse(&normalize_condition(line)).map(|p| p.eval(vars));
+                let _ = molang::parse_cached(&normalize_condition(line)).map(|p| p.eval(vars));
             }
             for line in &next_state.on_entry {
-                let _ = molang::parse(&normalize_condition(line)).map(|p| p.eval(vars));
+                let _ = molang::parse_cached(&normalize_condition(line)).map(|p| p.eval(vars));
             }
             let blend = if next_state.blend_transition > 0.0 {
                 next_state.blend_transition

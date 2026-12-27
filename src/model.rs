@@ -162,8 +162,42 @@ pub fn sprite_id(model_id: &str, texture_name: &str) -> String {
     )
 }
 
-/// Decodes an embedded image (PNG or WebP) to RGBA8 pixels, row by row from the top left.
+/// Decodes an embedded image (PNG, WebP or JPEG) to RGBA8 pixels, row by row
+/// from the top left.
 pub fn decode_image(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
+        let pixels = decoder.decode().map_err(|e| format!("jpeg: {e}"))?;
+        let info = decoder.info().ok_or("jpeg: no info")?;
+        let (width, height) = (info.width as u32, info.height as u32);
+        let rgba = match info.pixel_format {
+            jpeg_decoder::PixelFormat::RGB24 => pixels
+                .chunks_exact(3)
+                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+                .collect(),
+            jpeg_decoder::PixelFormat::L8 => pixels
+                .iter()
+                .flat_map(|&gray| [gray, gray, gray, 255])
+                .collect(),
+            jpeg_decoder::PixelFormat::L16 => pixels
+                .chunks_exact(2)
+                .flat_map(|pixel| [pixel[0], pixel[0], pixel[0], 255])
+                .collect(),
+            jpeg_decoder::PixelFormat::CMYK32 => pixels
+                .chunks_exact(4)
+                .flat_map(|pixel| {
+                    let [c, m, y, k] = [pixel[0] as u32, pixel[1] as u32, pixel[2] as u32, pixel[3] as u32];
+                    [
+                        ((255 - c) * (255 - k) / 255) as u8,
+                        ((255 - m) * (255 - k) / 255) as u8,
+                        ((255 - y) * (255 - k) / 255) as u8,
+                        255,
+                    ]
+                })
+                .collect(),
+        };
+        return Ok((width, height, rgba));
+    }
     if bytes.starts_with(b"RIFF") && bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
         let mut decoder =
             image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| format!("webp: {e}"))?;

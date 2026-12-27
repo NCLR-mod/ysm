@@ -11,6 +11,12 @@ pub const SELECTION_REQUEST: &str = "ysm:selection_request";
 pub const MODEL_CHANGED: &str = "ysm:model_changed";
 /// Payload: `{"kind":"sound"|"particle","effect":"<name>","model":"<id>"}`.
 pub const CUE: &str = "ysm:cue";
+/// Payload: `{"effect":"<name>"}`; asks YSM to play an animation sound cue.
+pub const PLAY_SOUND: &str = "ysm:play_sound";
+/// Payload: `{"animation":"<name>"}` (`null` to return to controller).
+pub const SET_ANIMATION: &str = "ysm:set_animation";
+/// Response: `{"model":<id|null>,"animation":<name|null>,"cache":{"hot":n,"cold":n,"swept":n}}`.
+pub const STATUS: &str = "ysm:status";
 
 static REQUESTS: OnceLock<Mutex<Vec<(String, usize)>>> = OnceLock::new();
 
