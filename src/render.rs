@@ -996,6 +996,7 @@ pub fn subtree_mask(model: &Model, roots: &[usize]) -> Vec<bool> {
 /// restricts drawing to the given bones and all their descendants; `hidden`
 /// removes the given bones and their descendants.
 pub fn draw_world(
+    id: &str,
     model: &Model,
     world: &[Affine],
     visible: &[bool],
@@ -1007,7 +1008,14 @@ pub fn draw_world(
 ) {
     let allowed = subtree.map(|roots| subtree_mask(model, roots));
     let blocked = hidden.map(|roots| subtree_mask(model, roots));
-    for (index, bone) in model.bones.iter().enumerate() {
+    let end=crate::retained::draw_prefix(id,model,world,visible,sprite,mirror_sprite,draw,allowed.as_deref(),blocked.as_deref());
+    draw_bone_range(model,world,visible,sprite,mirror_sprite,draw,allowed.as_deref(),blocked.as_deref(),end..model.bones.len());
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_bone_range(model:&Model,world:&[Affine],visible:&[bool],sprite:&str,mirror_sprite:Option<&str>,draw:&mut dyn BlockEntityDrawContext,
+    allowed:Option<&[bool]>,blocked:Option<&[bool]>,range:std::ops::Range<usize>) {
+    for index in range {
+        let bone=&model.bones[index];
         if bone.never_render
             || !visible.get(index).copied().unwrap_or(true)
             || allowed.as_ref().is_some_and(|a| !a[index])
@@ -1043,6 +1051,7 @@ pub fn draw_world(
 /// Draws the model (or a subtree of it) with the chosen sprites and returns
 /// animation cues.
 pub fn draw_bones(
+    id: &str,
     model: &Model,
     layers: &[ActiveLayer],
     pose: &PoseInput,
@@ -1052,11 +1061,12 @@ pub fn draw_bones(
     draw: &mut dyn BlockEntityDrawContext,
     subtree: Option<&[usize]>,
 ) -> Vec<Cue> {
-    draw_bones_impl(model, layers, pose, sprite, mirror_sprite, physics, draw, subtree, None)
+    draw_bones_impl(id,model, layers, pose, sprite, mirror_sprite, physics, draw, subtree, None)
 }
 
 /// Draws the whole model except the subtrees rooted at `hidden` bones.
 pub fn draw_bones_hiding(
+    id: &str,
     model: &Model,
     layers: &[ActiveLayer],
     pose: &PoseInput,
@@ -1066,10 +1076,11 @@ pub fn draw_bones_hiding(
     draw: &mut dyn BlockEntityDrawContext,
     hidden: &[usize],
 ) -> Vec<Cue> {
-    draw_bones_impl(model, layers, pose, sprite, mirror_sprite, physics, draw, None, Some(hidden))
+    draw_bones_impl(id,model, layers, pose, sprite, mirror_sprite, physics, draw, None, Some(hidden))
 }
 
 fn draw_bones_impl(
+    id: &str,
     model: &Model,
     layers: &[ActiveLayer],
     pose: &PoseInput,
@@ -1098,7 +1109,7 @@ fn draw_bones_impl(
         );
     }
     let (world, visible, _) = bone_matrices(model, layers, pose, physics);
-    draw_world(model, &world, &visible, sprite, mirror_sprite, draw, subtree, hidden);
+    draw_world(id,model, &world, &visible, sprite, mirror_sprite, draw, subtree, hidden);
     cues
 }
 
@@ -1106,6 +1117,7 @@ fn draw_bones_impl(
 /// mirrored faces, the horizontally flipped copy) into `draw`'s entity frame,
 /// and returns animation cues.
 pub fn draw(
+    id: &str,
     model: &Model,
     layers: &[ActiveLayer],
     pose: &PoseInput,
@@ -1114,7 +1126,7 @@ pub fn draw(
     physics: &mut PhysicsBank,
     draw: &mut dyn BlockEntityDrawContext,
 ) -> Vec<Cue> {
-    draw_bones(model, layers, pose, sprite, mirror_sprite, physics, draw, None)
+    draw_bones(id,model, layers, pose, sprite, mirror_sprite, physics, draw, None)
 }
 
 /// Evaluates a Molang condition against a frame's base variables.

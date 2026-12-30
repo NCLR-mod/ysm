@@ -9,6 +9,7 @@
 mod anim;
 mod default_animation;
 mod default_animation_data;
+mod retained;
 mod avif;
 mod controller;
 mod events;
@@ -1488,6 +1489,8 @@ fn debug_lines(state: &State, _host: &dyn ClientHost) -> Vec<String> {
         lines.push(format!("原版默认动画：{} 个（仅缺失动作回退）",crate::default_animation::bank().animations.len()));
         if entry.anims.animations.is_empty(){lines.push("模型没有自带动画，使用原版默认动画补齐".to_owned());}
     }
+    let (chunks,faces,bones)=retained::stats();
+    lines.push(format!("原生网格：{} 批 / {} 面 / {} 骨骼已处理",chunks,faces,bones));
     if !state.pending.is_empty(){lines.push(format!("待加载模型：{}",state.pending.len()));}
     lines.push(format!(
         "缓存：热={} 冷={} 已清理={}",
@@ -3327,12 +3330,14 @@ impl Hooks for Ysm {
             // standing still; never load unrelated models during movement.
             if selecting||(!state.preview_pose.as_ref().is_some_and(|p|p.walk_speed>0.05)&&work_tick%20==0){state.pending.pop_front()}else{None}
         });
+        let did_import=job.is_some();
         if let Some(name) = job {
             let id = sources::model_id_of(&name);
             signature::clear_last();
             let outcome = sources::read(&*host, &name)
                 .and_then(|bytes| sources::load(&*host, &name, &bytes));
             if outcome.is_ok() {
+                retained::invalidate(host,&id);
                 let stale=with_state(|s|{
                     if s.active.as_ref().is_some_and(|active|active.model==id){s.anims.clear();s.active.take()}else{None}
                 });
@@ -3402,7 +3407,18 @@ impl Hooks for Ysm {
                     }
                 }
             }
-            if work_tick%5!=0{activate_textures(&mut *host,state);}
+            // A new texture upload and native mesh creation must not stack
+            // in the same tick. A catalog import also owns its tick budget.
+            let already_active=state.active.as_ref().is_some_and(|a|state.selected.as_deref()==Some(a.model.as_str())&&state.texture_index==a.texture);
+            if work_tick%5!=0&&!did_import{activate_textures(&mut *host,state);}
+            if already_active&&!did_import&&host.playing()&&host.mod_screen()!=Some(MOD)&&work_tick%5!=0{
+                if let Some(active)=state.active.as_ref(){
+                    if let Some(entry)=state.models.iter().find(|m|m.id==active.model){
+                        retained::maintain(host,&entry.id,&entry.geo,active.mirror.is_some());
+                    }
+                }else if !enabled(state,host){retained::clear_all(host);}
+            }
+
             if work_tick%10==0{trim_decoded_textures(state);}
             if state.dirty && host.millis().saturating_sub(state.saved_at) > 400 {
                 state.dirty = false;
@@ -3632,6 +3648,7 @@ impl Hooks for Ysm {
         }
         let cues = if hidden.is_empty() {
             render::draw(
+                &entry.id,
                 &entry.geo,
                 &animation,
                 &pose,
@@ -3642,6 +3659,7 @@ impl Hooks for Ysm {
             )
         } else {
             render::draw_bones_hiding(
+                &entry.id,
                 &entry.geo,
                 &animation,
                 &pose,

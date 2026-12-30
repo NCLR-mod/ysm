@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "ysm"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aes",
  "avif-parse",

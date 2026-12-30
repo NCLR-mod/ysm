@@ -126,6 +126,7 @@ pub fn background(
     draw.translate([-phase.sin() * bob * 0.5, phase.cos().abs() * bob, 0.0]);
     draw.translate([0.0, -1.5, 0.0]);
     render::draw_bones(
+        &entry.id,
         &entry.geo,
         &animation,
         &pose,
@@ -176,6 +177,7 @@ pub fn arm(
     draw.translate([if event.left { 0.25 } else { -0.25 }, 1.8, 0.0]);
     draw.scale([-1.0, -1.0, 1.0]);
     render::draw_bones(
+        &entry.id,
         &entry.geo,
         &animation,
         &pose,
