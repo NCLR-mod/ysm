@@ -81,6 +81,40 @@ struct CardPreview {
     height: u32,
 }
 
+/// Last high-resolution frame of the selected model, kept on the CPU so
+/// reopening the picker (or switching back to a texture) can show it at once
+/// without rasterising synchronously.
+struct PreviewCache {
+    model: String,
+    texture: usize,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+/// A chunked preview frame currently being rasterised across client ticks.
+struct PreviewJobState {
+    model: String,
+    texture: usize,
+    job: preview::RasterJob,
+}
+
+/// A chunked model-card thumbnail currently being rasterised.
+struct CardJobState {
+    slot: usize,
+    model: String,
+    texture: usize,
+    job: preview::RasterJob,
+}
+
+/// A finished card thumbnail kept in memory so revisiting a page or reopening
+/// the picker does not have to render the model again.
+struct CardThumbCache {
+    model: String,
+    texture: usize,
+    pixels: Vec<u8>,
+}
+
 struct State {
     loaded: bool,
     models: Vec<model::ModelEntry>,
@@ -106,6 +140,14 @@ struct State {
     preview_last: u64,
     /// Static model-grid thumbnails for the visible cards (one slot per card).
     card_previews: Vec<Option<CardPreview>>,
+    /// Chunked preview frame being rasterised for the selected model.
+    preview_job: Option<PreviewJobState>,
+    /// Last completed preview frame kept on the CPU for instant redisplay.
+    preview_cache: Option<PreviewCache>,
+    /// Chunked thumbnail being rasterised for one model card.
+    card_job: Option<CardJobState>,
+    /// Completed card thumbnails, kept across pages/menu openings.
+    card_cache: Vec<CardThumbCache>,
     /// Recent pose samples, one every 250 ms of rendered frames: (anim, on_ground, walk_speed).
     /// The menu summarizes them, so a walk's data survives until the player can look.
     pose_history: Vec<(String, bool, f32)>,
@@ -228,6 +270,10 @@ impl Default for State {
             preview_uploaded: None,
             preview_last: 0,
             card_previews: (0..CARDS_VISIBLE).map(|_| None).collect(),
+            preview_job: None,
+            preview_cache: None,
+            card_job: None,
+            card_cache: Vec::new(),
             pose_history: Vec::new(),
             last_pose_log: 0,
             page: 0,
@@ -297,12 +343,15 @@ fn choose_with_override<'a>(
     now: f64,
     override_name: Option<&str>,
 ) -> Vec<render::ActiveLayer<'a>> {
-    if let Some(name) = override_name {
-        if let Some(layers) = render::choose_override(&entry.anims, memory, pose, name) {
-            return layers;
-        }
-    }
-    render::choose(&entry.anims, &entry.controllers, memory, pose, vars, now)
+    render::choose_with_override(
+        &entry.anims,
+        &entry.controllers,
+        memory,
+        pose,
+        vars,
+        now,
+        override_name,
+    )
 }
 
 /// Maps an item's registry id to YSM's `InnerClassify.getItemType` hold
@@ -413,15 +462,38 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(state)
 }
 
-/// The menu preview's dynamic texture id and pixel size.
+/// The menu preview's dynamic texture id and pixel size. The left preview box
+/// is ~117×151 GUI pixels; on tablets (GUI scale 3–4) that is 350–600 physical
+/// pixels, so rasterising at 384×480 keeps it crisp instead of visibly blurred.
 const PREVIEW_ID: &str = "ysm:preview/selected";
-const PREVIEW_W: u32 = 128;
-const PREVIEW_H: u32 = 160;
+const PREVIEW_W: u32 = 384;
+const PREVIEW_H: u32 = 480;
+/// Delay between animated preview frames (the actual frame is spread across
+/// several ticks when its rasterisation exceeds one tick's pixel budget).
+const PREVIEW_INTERVAL_MS: u64 = 60;
+/// Approximate pixel fill work allowed per client tick for preview animation.
+const PREVIEW_PIXEL_BUDGET: u32 = 250_000;
+/// Approximate pixel fill work allowed per client tick for a card thumbnail.
+const CARD_PIXEL_BUDGET: u32 = 250_000;
+/// How many finished card thumbnails to keep on the CPU.
+const CARD_CACHE_MAX: usize = 24;
+
+/// Marks the animated preview as needing a fresh render and cancels any
+/// in-flight chunked render (used after selecting/switching models/textures,
+/// toggling parts, or changing the animation override).
+fn invalidate_preview(state: &mut State) {
+    state.preview_last = 0;
+    state.preview_job = None;
+    state.preview_cache = None;
+}
 
 /// (Re)rasters the selected model into the GUI atlas for the menu's animated
 /// preview. Called from the tick while the menu is open (20 Hz, never per
-/// render frame), advancing the model's animation each tick.
+/// render frame). The first frame of a selection is rendered once so the
+/// preview appears immediately; later animation frames are split into small
+/// per-tick rasterisation steps so a heavy model cannot stall the picker.
 fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
+    let millis = host.millis();
     // What the preview should show right now.
     let wanted = with_state(|state| {
         let Some(model_id) = state.selected.clone() else {
@@ -438,7 +510,11 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
         Some((model_id, texture_index))
     });
     let Some((model_id, texture_index)) = wanted else {
-        if with_state(|state| state.preview_uploaded.take().is_some()) {
+        let had = with_state(|state| {
+            state.preview_job = None;
+            state.preview_uploaded.take().is_some()
+        });
+        if had {
             if let Ok(identifier) = Identifier::parse(PREVIEW_ID) {
                 let _ = host.free_dynamic_texture(&identifier);
             }
@@ -446,37 +522,186 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
         return;
     };
 
-    // Raster the current animation frame under the lock (pure CPU on the
-    // model's own data), then hand the pixels to the host with the lock
-    // released. Called once per client tick while the menu is open, so the
-    // picker's preview animates like the world model.
-    let pose = with_state(|state| render_ext::player_pose(&*host, state));
-    let millis = host.millis();
-    let now = millis as f64;
-    let rendered = with_state(|state| -> Option<(Vec<u8>, u32, u32)> {
-        let index = state
-            .models
-            .iter()
-            .position(|model| model.id == model_id)
-            .unwrap();
-        let textures = &state.models[index].textures;
-        let texture_index = state.texture_index.min(textures.len() - 1);
-        let same = state.preview_uploaded.as_ref().is_some_and(|(id, texture, ..)| {
-            id == &model_id && *texture == texture_index
-        });
-        // Very large models (400+ bones, 15k+ quads) are expensive to
-        // software-rasterise; animate them at a lower preview cadence rather
-        // than stalling the client tick every 50 ms.
-        let interval = if state.models[index].geo.bones.len() >= 300 { 140 } else { 80 };
-        if same && millis.saturating_sub(state.preview_last) < interval {
-            return None;
+    // Drop a stale GPU image/job from another model or texture selection.
+    let stale = with_state(|state| {
+        let matches = state
+            .preview_uploaded
+            .as_ref()
+            .is_some_and(|(id, texture, ..)| id == &model_id && *texture == texture_index);
+        if !matches {
+            state.preview_uploaded = None;
+            state.preview_job = None;
+            state.preview_last = 0;
         }
+        !matches
+    });
+    if stale {
+        if let Ok(identifier) = Identifier::parse(PREVIEW_ID) {
+            let _ = host.free_dynamic_texture(&identifier);
+        }
+    }
+
+    let uploaded = with_state(|state| state.preview_uploaded.is_some());
+    if !uploaded {
+        // Reuse the last completed frame for this selection (e.g. reopening
+        // the menu) so the preview appears instantly without any raster work.
+        let cached = with_state(|state| -> Option<PreviewCache> {
+            let matches = state.preview_cache.as_ref().is_some_and(|cache| {
+                cache.model == model_id
+                    && cache.texture == texture_index
+                    && cache.width == PREVIEW_W
+                    && cache.height == PREVIEW_H
+            });
+            if matches { state.preview_cache.take() } else { None }
+        });
+        if let Some(cache) = cached {
+            let Ok(identifier) = Identifier::parse(PREVIEW_ID) else { return; };
+            let _ = host.free_dynamic_texture(&identifier);
+            match host.create_dynamic_texture(&identifier, cache.width, cache.height, &cache.pixels) {
+                Ok(()) => {
+                    with_state(|state| {
+                        state.preview_uploaded = Some((
+                            cache.model.clone(),
+                            cache.texture,
+                            cache.width,
+                            cache.height,
+                        ));
+                        state.preview_last = millis;
+                        state.preview_cache = Some(cache);
+                    });
+                    return;
+                }
+                Err(error) => {
+                    log::warn!("ysm: preview upload failed: {error}");
+                    with_state(|state| state.preview_cache = Some(cache));
+                }
+            }
+        }
+        // First frame of a new selection: render once synchronously so the
+        // picker immediately shows the real model; animation frames are
+        // chunked afterwards.
+        let pose = with_state(|state| render_ext::player_pose(&*host, state));
+        let rendered = with_state(|state| -> Option<(Vec<u8>, u32, u32)> {
+            let index = state
+                .models
+                .iter()
+                .position(|model| model.id == model_id)
+                .unwrap();
+            let entry = &state.models[index];
+            let textures = &entry.textures;
+            let texture_index = state.texture_index.min(textures.len() - 1);
+            let texture = &textures[texture_index];
+            let rgba = texture
+                .rgba
+                .as_ref()
+                .map(|rgba| (rgba.as_slice(), texture.width, texture.height));
+            let hidden = hidden_part_roots(state, entry);
+            let memory = state.anims.entry(2).or_default();
+            let values = render::base_vars(&pose, pose.age - memory.start);
+            let mut vars = crate::molang::Vars::new(&values);
+            render::apply_extra_vars(&mut vars, &pose);
+            let animation = choose_with_override(
+                entry,
+                memory,
+                &pose,
+                &mut vars,
+                millis as f64,
+                state.anim_override.as_deref(),
+            );
+            let mut physics = crate::physics::PhysicsBank::default();
+            Some((
+                preview::render(
+                    &entry.geo,
+                    &animation,
+                    &pose,
+                    &mut physics,
+                    rgba,
+                    PREVIEW_W,
+                    PREVIEW_H,
+                    if hidden.is_empty() { None } else { Some(hidden.as_slice()) },
+                ),
+                PREVIEW_W,
+                PREVIEW_H,
+            ))
+        });
+        if let Some((pixels, width, height)) = rendered {
+            let Ok(identifier) = Identifier::parse(PREVIEW_ID) else { return; };
+            let _ = host.free_dynamic_texture(&identifier);
+            match host.create_dynamic_texture(&identifier, width, height, &pixels) {
+                Ok(()) => {
+                    with_state(|state| {
+                        state.preview_uploaded =
+                            Some((model_id.clone(), texture_index, width, height));
+                        state.preview_last = millis;
+                        state.preview_cache = Some(PreviewCache {
+                            model: model_id,
+                            texture: texture_index,
+                            width,
+                            height,
+                            pixels,
+                        });
+                    });
+                }
+                Err(error) => log::warn!("ysm: preview upload failed: {error}"),
+            }
+        }
+        return;
+    }
+
+    // Animated update: advance at most one bounded rasterisation chunk this
+    // tick. The next chunk continues next tick, so a 30k-quad model never
+    // freezes the picker for tens of milliseconds at once.
+    let mut completed: Option<PreviewCache> = None;
+    with_state(|state| {
+        if let Some(job_state) = state.preview_job.as_ref()
+            && (job_state.model != model_id || job_state.texture != texture_index)
+        {
+            state.preview_job = None;
+            state.preview_last = 0;
+        }
+        if let Some(mut job_state) = state.preview_job.take() {
+            if let Some(index) = state
+                .models
+                .iter()
+                .position(|model| model.id == job_state.model)
+            {
+                let entry = &state.models[index];
+                if job_state.texture < entry.textures.len() {
+                    let texture = &entry.textures[job_state.texture];
+                    let rgba = texture
+                        .rgba
+                        .as_ref()
+                        .map(|rgba| (rgba.as_slice(), texture.width, texture.height));
+                    if job_state.job.step(rgba, PREVIEW_PIXEL_BUDGET) {
+                        completed = Some(PreviewCache {
+                            model: job_state.model,
+                            texture: job_state.texture,
+                            width: job_state.job.width(),
+                            height: job_state.job.height(),
+                            pixels: job_state.job.into_pixels(),
+                        });
+                    } else {
+                        state.preview_job = Some(job_state);
+                    }
+                }
+            }
+            return;
+        }
+        if millis.saturating_sub(state.preview_last) < PREVIEW_INTERVAL_MS {
+            return;
+        }
+        let Some(index) = state.models.iter().position(|model| model.id == model_id) else {
+            return;
+        };
+        let pose = render_ext::player_pose(&*host, state);
+        let entry = &state.models[index];
+        let textures = &entry.textures;
+        let texture_index = state.texture_index.min(textures.len() - 1);
         let texture = &textures[texture_index];
         let rgba = texture
             .rgba
             .as_ref()
             .map(|rgba| (rgba.as_slice(), texture.width, texture.height));
-        let entry = &state.models[index];
         let hidden = hidden_part_roots(state, entry);
         let memory = state.anims.entry(2).or_default();
         let values = render::base_vars(&pose, pose.age - memory.start);
@@ -487,53 +712,56 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
             memory,
             &pose,
             &mut vars,
-            now,
+            millis as f64,
             state.anim_override.as_deref(),
         );
         let mut physics = crate::physics::PhysicsBank::default();
-        Some((
-            preview::render(
-                &entry.geo,
-                &animation,
-                &pose,
-                &mut physics,
-                rgba,
-                PREVIEW_W,
-                PREVIEW_H,
-                if hidden.is_empty() { None } else { Some(hidden.as_slice()) },
-            ),
+        let mut job = preview::prepare(
+            &entry.geo,
+            &animation,
+            &pose,
+            &mut physics,
             PREVIEW_W,
             PREVIEW_H,
-        ))
-    });
-    let Some((pixels, width, height)) = rendered else { return; };
-    let identifier = match Identifier::parse(PREVIEW_ID) {
-        Ok(identifier) => identifier,
-        Err(_) => return,
-    };
-    let created = if with_state(|state| {
-        state
-            .preview_uploaded
-            .as_ref()
-            .is_some_and(|(id, ..)| *id == model_id)
-    }) {
-        host.update_dynamic_texture(&identifier, width, height, &pixels)
-    } else {
-        if let Ok(existing) = Identifier::parse(PREVIEW_ID) {
-            // A stale image from another selection lingers only when the free
-            // above raced; recreate over it.
-            let _ = host.free_dynamic_texture(&existing);
-        }
-        host.create_dynamic_texture(&identifier, width, height, &pixels)
-    };
-    match created {
-        Ok(()) => {
-            with_state(|state| {
-                state.preview_uploaded = Some((model_id, texture_index, width, height));
-                state.preview_last = millis;
+            if hidden.is_empty() { None } else { Some(hidden.as_slice()) },
+        );
+        let width = job.width();
+        let height = job.height();
+        if job.step(rgba, PREVIEW_PIXEL_BUDGET) {
+            completed = Some(PreviewCache {
+                model: model_id,
+                texture: texture_index,
+                width,
+                height,
+                pixels: job.into_pixels(),
+            });
+        } else {
+            state.preview_job = Some(PreviewJobState {
+                model: model_id,
+                texture: texture_index,
+                job,
             });
         }
-        Err(error) => log::warn!("ysm: preview upload failed: {error}"),
+    });
+    if let Some(cache) = completed {
+        let Ok(identifier) = Identifier::parse(PREVIEW_ID) else { return; };
+        match host.update_dynamic_texture(&identifier, cache.width, cache.height, &cache.pixels) {
+            Ok(()) => {
+                with_state(|state| {
+                    state.preview_uploaded =
+                        Some((cache.model.clone(), cache.texture, cache.width, cache.height));
+                    // The chunked frame itself may have taken longer than the
+                    // frame interval; start the next frame on the next tick
+                    // instead of adding an extra idle gap on top.
+                    state.preview_last = millis.saturating_sub(PREVIEW_INTERVAL_MS);
+                    state.preview_cache = Some(cache);
+                });
+            }
+            Err(error) => {
+                log::warn!("ysm: preview upload failed: {error}");
+                with_state(|state| state.preview_last = millis);
+            }
+        }
     }
 }
 
@@ -557,9 +785,10 @@ fn release_card_previews(host: &mut dyn ClientHost) {
     }
 }
 
-/// Rasterises static thumbnails for the visible model cards, at most two per
-/// tick. Cards keep their texture until the page/filter changes or the screen
-/// closes, so the grid never has to redraw every model each frame.
+/// Rasterises static thumbnails for the visible model cards. Finished
+/// thumbnails are cached on the CPU, and a new one is built in bounded
+/// per-tick rasterisation chunks, so browsing pages and reopening the picker
+/// stay smooth even for heavy models.
 fn ensure_card_previews(host: &mut dyn ClientHost) {
     let now = host.millis() as f64;
     let desired = with_state(|state| -> Vec<(usize, String, usize)> {
@@ -589,7 +818,6 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
         out
     });
     let mut free_ids = Vec::new();
-    let mut pending = Vec::new();
     with_state(|state| {
         for slot in 0..state.card_previews.len() {
             let wanted = desired.iter().any(|(s, model, texture)| {
@@ -602,10 +830,12 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
                 free_ids.push(card_preview_id(slot));
             }
         }
-        for (slot, model, texture) in &desired {
-            if state.card_previews[*slot].is_none() {
-                pending.push((*slot, model.clone(), *texture));
-            }
+        if let Some(job) = state.card_job.as_ref()
+            && !desired.iter().any(|(slot, model, texture)| {
+                *slot == job.slot && *model == job.model && *texture == job.texture
+            })
+        {
+            state.card_job = None;
         }
     });
     for id in free_ids {
@@ -613,73 +843,179 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
             let _ = host.free_dynamic_texture(&id);
         }
     }
-    for (slot, model_id, texture_index) in pending.into_iter().take(1) {
-        let rendered = with_state(|state| -> Option<Vec<u8>> {
-            let index = state.models.iter().position(|model| model.id == model_id)?;
-            {
-                let entry = &mut state.models[index];
-                if texture_index >= entry.textures.len() {
-                    return None;
-                }
-                let texture = &mut entry.textures[texture_index];
-                if texture.rgba.is_none() {
-                    match model::decode_image(&texture.png) {
-                        Ok((width, height, rgba)) => {
-                            texture.width = width;
-                            texture.height = height;
-                            texture.rgba = Some(rgba);
-                        }
-                        Err(error) => {
-                            log::warn!("ysm: decode {model_id} card texture: {error}");
-                            return None;
-                        }
-                    }
-                }
-            }
-            let mut pose = render_ext::player_pose(&*host, state);
-            pose.extra_vars.clear();
-            let entry = &state.models[index];
-            let texture = &entry.textures[texture_index];
-            let rgba = texture
-                .rgba
+
+    // 1. Upload already-rendered thumbnails from the CPU cache.
+    let mut cached_uploads: Vec<(usize, String, usize, Vec<u8>)> = Vec::new();
+    let mut missing: Vec<(usize, String, usize)> = Vec::new();
+    with_state(|state| {
+        for (slot, model, texture) in &desired {
+            if state.card_previews[*slot]
                 .as_ref()
-                .map(|rgba| (rgba.as_slice(), texture.width, texture.height));
-            let mut memory = render::AnimMemory::default();
-            let values = render::base_vars(&pose, 0.0);
-            let mut vars = crate::molang::Vars::new(&values);
-            let animation = choose_with_override(entry, &mut memory, &pose, &mut vars, now, None);
-            let mut physics = crate::physics::PhysicsBank::default();
-            let hidden: Vec<usize> = entry
-                .parts
+                .is_some_and(|preview| preview.model == *model && preview.texture == *texture)
+            {
+                continue;
+            }
+            if let Some(hit) = state
+                .card_cache
                 .iter()
-                .flat_map(|part| part.roots.iter().copied())
-                .collect();
-            Some(preview::render(
-                &entry.geo,
-                &animation,
-                &pose,
-                &mut physics,
-                rgba,
-                CARD_PREVIEW_W,
-                CARD_PREVIEW_H,
-                if hidden.is_empty() { None } else { Some(hidden.as_slice()) },
-            ))
-        });
-        let Some(pixels) = rendered else { continue; };
+                .find(|cache| cache.model == *model && cache.texture == *texture)
+            {
+                cached_uploads.push((*slot, model.clone(), *texture, hit.pixels.clone()));
+            } else {
+                missing.push((*slot, model.clone(), *texture));
+            }
+        }
+    });
+    for (slot, model, texture, pixels) in cached_uploads {
         let id = card_preview_id(slot);
         let Ok(identifier) = Identifier::parse(&id) else { continue; };
         match host.create_dynamic_texture(&identifier, CARD_PREVIEW_W, CARD_PREVIEW_H, &pixels) {
             Ok(()) => {
                 with_state(|state| {
                     state.card_previews[slot] = Some(CardPreview {
-                        model: model_id,
-                        texture: texture_index,
+                        model,
+                        texture,
                         width: CARD_PREVIEW_W,
                         height: CARD_PREVIEW_H,
                     });
                 });
             }
             Err(error) => log::warn!("ysm: card preview upload failed: {error}"),
+        }
+    }
+
+    // 2. Build at most one missing thumbnail per tick, split over ticks by the
+    // same bounded rasterisation steps as the animated preview.
+    let mut completed: Option<(usize, String, usize, Vec<u8>)> = None;
+    with_state(|state| {
+        if state.card_job.is_none() {
+            let next = missing.into_iter().find(|(slot, model, texture)| {
+                !state.card_previews[*slot]
+                    .as_ref()
+                    .is_some_and(|preview| preview.model == *model && preview.texture == *texture)
+            });
+            if let Some((slot, model, texture)) = next
+                && let Some(index) = state.models.iter().position(|entry| entry.id == model)
+            {
+                let decoded = {
+                    let entry = &mut state.models[index];
+                    if texture >= entry.textures.len() {
+                        false
+                    } else {
+                        let tex = &mut entry.textures[texture];
+                        if tex.rgba.is_none() {
+                            match model::decode_image(&tex.png) {
+                                Ok((width, height, rgba)) => {
+                                    tex.width = width;
+                                    tex.height = height;
+                                    tex.rgba = Some(rgba);
+                                }
+                                Err(error) => {
+                                    log::warn!("ysm: decode {model} card texture: {error}");
+                                }
+                            }
+                        }
+                        tex.rgba.is_some()
+                    }
+                };
+                if decoded {
+                    let mut pose = render_ext::player_pose(&*host, state);
+                    pose.extra_vars.clear();
+                    let entry = &state.models[index];
+                    let texture_ref = &entry.textures[texture];
+                    let rgba = texture_ref
+                        .rgba
+                        .as_ref()
+                        .map(|rgba| (rgba.as_slice(), texture_ref.width, texture_ref.height));
+                    let mut memory = render::AnimMemory::default();
+                    let values = render::base_vars(&pose, 0.0);
+                    let mut vars = crate::molang::Vars::new(&values);
+                    let animation =
+                        choose_with_override(entry, &mut memory, &pose, &mut vars, now, None);
+                    let mut physics = crate::physics::PhysicsBank::default();
+                    let hidden: Vec<usize> = entry
+                        .parts
+                        .iter()
+                        .flat_map(|part| part.roots.iter().copied())
+                        .collect();
+                    let job = preview::prepare(
+                        &entry.geo,
+                        &animation,
+                        &pose,
+                        &mut physics,
+                        CARD_PREVIEW_W,
+                        CARD_PREVIEW_H,
+                        if hidden.is_empty() { None } else { Some(hidden.as_slice()) },
+                    );
+                    state.card_job = Some(CardJobState {
+                        slot,
+                        model,
+                        texture,
+                        job,
+                    });
+                }
+            }
+        }
+        if let Some(mut job_state) = state.card_job.take() {
+            if let Some(index) = state
+                .models
+                .iter()
+                .position(|entry| entry.id == job_state.model)
+            {
+                let entry = &state.models[index];
+                if job_state.texture < entry.textures.len() {
+                    let texture = &entry.textures[job_state.texture];
+                    let rgba = texture
+                        .rgba
+                        .as_ref()
+                        .map(|rgba| (rgba.as_slice(), texture.width, texture.height));
+                    if job_state.job.step(rgba, CARD_PIXEL_BUDGET) {
+                        completed = Some((
+                            job_state.slot,
+                            job_state.model,
+                            job_state.texture,
+                            job_state.job.into_pixels(),
+                        ));
+                    } else {
+                        state.card_job = Some(job_state);
+                    }
+                }
+            }
+        }
+    });
+    if let Some((slot, model, texture, pixels)) = completed {
+        let id = card_preview_id(slot);
+        if let Ok(identifier) = Identifier::parse(&id) {
+            let _ = host.free_dynamic_texture(&identifier);
+            match host.create_dynamic_texture(&identifier, CARD_PREVIEW_W, CARD_PREVIEW_H, &pixels) {
+                Ok(()) => {
+                    with_state(|state| {
+                        state.card_previews[slot] = Some(CardPreview {
+                            model: model.clone(),
+                            texture,
+                            width: CARD_PREVIEW_W,
+                            height: CARD_PREVIEW_H,
+                        });
+                        if let Some(existing) = state
+                            .card_cache
+                            .iter_mut()
+                            .find(|cache| cache.model == model && cache.texture == texture)
+                        {
+                            existing.pixels = pixels;
+                        } else {
+                            if state.card_cache.len() >= CARD_CACHE_MAX {
+                                state.card_cache.remove(0);
+                            }
+                            state.card_cache.push(CardThumbCache {
+                                model,
+                                texture,
+                                pixels,
+                            });
+                        }
+                    });
+                }
+                Err(error) => log::warn!("ysm: card preview upload failed: {error}"),
+            }
         }
     }
 }
@@ -733,13 +1069,13 @@ fn toggle_part(state: &mut State, model_id: &str, key: &str) {
     } else {
         list.push(key.to_owned());
     }
-    state.preview_last = 0;
+    invalidate_preview(state);
     state.dirty = true;
 }
 
 fn set_model_parts(state: &mut State, model_id: &str, keys: Vec<String>) {
     state.parts_enabled.insert(model_id.to_owned(), keys);
-    state.preview_last = 0;
+    invalidate_preview(state);
     state.dirty = true;
 }
 
@@ -765,7 +1101,18 @@ fn queue_files(state: &mut State, files: Vec<(String, u64)>) {
         }
         state.seen.insert(name.clone(), modified);
         if previous.is_some() {
-            state.models.retain(|model| model.id != sources::model_id_of(&name));
+            let id = sources::model_id_of(&name);
+            state.models.retain(|model| model.id != id);
+            state.card_cache.retain(|cache| cache.model != id);
+            if state.preview_cache.as_ref().is_some_and(|cache| cache.model == id) {
+                state.preview_cache = None;
+            }
+            if state.preview_job.as_ref().is_some_and(|job| job.model == id) {
+                invalidate_preview(state);
+            }
+            if state.card_job.as_ref().is_some_and(|job| job.model == id) {
+                state.card_job = None;
+            }
         }
         state.pending.push_back(name);
     }
@@ -1028,9 +1375,10 @@ const CARD_STEP_X: f32 = 62.0 * UI_SCALE;
 const CARD_STEP_Y: f32 = 102.0 * UI_SCALE;
 const CARD_LABEL_H: f32 = 26.0 * UI_SCALE;
 const CARDS_VISIBLE: usize = 10;
-/// Card thumbnail dynamic texture size.
-const CARD_PREVIEW_W: u32 = 96;
-const CARD_PREVIEW_H: u32 = 120;
+/// Card thumbnail dynamic texture size (about 1:1 with the physical card
+/// image on tablet GUI scales, so the preview is sharp rather than blurred).
+const CARD_PREVIEW_W: u32 = 176;
+const CARD_PREVIEW_H: u32 = 256;
 
 /// YSM's palette: charcoal panels, cream text and accents, dodger-blue
 /// selection and dark card grey (`PlayerModelScreen`/`FlatColorButton`).
@@ -1875,7 +2223,7 @@ fn set_config_value(state: &mut State, model_id: &str, form: &model::RouletteFor
         .entry(model_id.to_owned())
         .or_default()
         .insert(key, value);
-    state.preview_last = 0;
+    invalidate_preview(state);
 }
 
 fn format_decimal(value: f32) -> String {
@@ -2014,7 +2362,7 @@ fn apply_label_program(state: &mut State, model_id: &str, program: &str) {
         }
     }
     state.config_values.insert(model_id.to_owned(), values);
-    state.preview_last = 0;
+    invalidate_preview(state);
 }
 
 fn apply_slider_value(state: &mut State, model_id: &str, form: &model::RouletteForm, mouse_base_x: f32) {
@@ -2570,7 +2918,7 @@ fn quick_menu_click(
                     state.anim_override = Some(animation_key);
                 }
                 state.roulette_anim = true;
-                state.preview_last = 0;
+                invalidate_preview(state);
                 state.dirty = true;
                 CLOSE_REQUIRED.store(true, Ordering::Relaxed);
             }
@@ -2764,7 +3112,7 @@ fn cycle_texture(state: &mut State) {
         state.anim_override = None;
         state.roulette_anim = false;
         state.texture_index = (state.texture_index + 1) % count;
-        state.preview_last = 0;
+        invalidate_preview(state);
         state.dirty = true;
     }
 }
@@ -2877,7 +3225,11 @@ impl Hooks for Ysm {
             release_card_previews(host);
             with_state(|state| {
                 state.quick_menu = false;
+                // Keep `preview_cache`: reopening the picker reuses the last
+                // frame instantly; only the in-flight job is discarded.
                 state.preview_last = 0;
+                state.preview_job = None;
+                state.card_job = None;
                 state.ring_config = None;
                 state.ring_config_scroll = 0.0;
                 state.ring_drag = None;
@@ -2897,7 +3249,7 @@ impl Hooks for Ysm {
             {
                 state.anim_override = None;
                 state.roulette_anim = false;
-                state.preview_last = 0;
+                invalidate_preview(state);
                 state.dirty = true;
             }
         });
@@ -3043,9 +3395,20 @@ impl Hooks for Ysm {
                         entry.geo.bones.len(),
                         entry.textures.len()
                     );
-                    state.models.retain(|model| model.id != entry.id);
+                    let id = entry.id.clone();
+                    state.models.retain(|model| model.id != id);
                     state.models.push(entry);
                     state.models.sort_by(|a, b| a.id.cmp(&b.id));
+                    state.card_cache.retain(|cache| cache.model != id);
+                    if state.preview_cache.as_ref().is_some_and(|cache| cache.model == id) {
+                        state.preview_cache = None;
+                    }
+                    if state.card_job.as_ref().is_some_and(|job| job.model == id) {
+                        state.card_job = None;
+                    }
+                    if state.preview_job.as_ref().is_some_and(|job| job.model == id) {
+                        invalidate_preview(state);
+                    }
                 }
                 Err(error) => {
                     log::warn!("ysm: cannot load {name}: {error}");
@@ -3127,6 +3490,7 @@ impl Hooks for Ysm {
                     with_state(|state| {
                         state.anim_override = anim;
                         state.roulette_anim = false;
+                        invalidate_preview(state);
                         state.dirty = true;
                     });
                     *event.response = "{\"cancel\":false}".into();
@@ -3873,7 +4237,7 @@ impl Hooks for Ysm {
                                 };
                                 state.anim_override = row.clone();
                                 state.roulette_anim = false;
-                                state.preview_last = 0;
+                                invalidate_preview(state);
                                 state.dirty = true;
                                 break;
                             }

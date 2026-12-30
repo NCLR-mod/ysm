@@ -113,6 +113,11 @@ pub struct AnimMemory {
     pub start: f64,
     /// Start age per active animation layer (parallel layers keep their own clock).
     pub layers: Vec<(String, f64)>,
+    /// Last extra animation played via the roulette/action picker and when it
+    /// started, kept separate from the base animation's `name`/`start` so the
+    /// base idle/controller layers keep running underneath it.
+    pub override_name: String,
+    pub override_start: f64,
     /// Running state machines for every controller in the model.
     pub controllers: Vec<controller::Runtime>,
     pub physics: PhysicsBank,
@@ -470,21 +475,6 @@ fn update_controllers<'a>(
     out
 }
 
-fn layer_for_override<'a>(
-    anims: &'a AnimFile,
-    memory: &mut AnimMemory,
-    pose: &PoseInput,
-    name: &str,
-) -> Option<Vec<ActiveLayer<'a>>> {
-    let animation = anim_lookup(anims, name)?;
-    if memory.name != animation.name {
-        memory.name = animation.name.clone();
-        memory.start = pose.age;
-    }
-    let tick = tick_for(animation, (pose.age - memory.start).max(0.0));
-    Some(vec![ActiveLayer { animation, tick }])
-}
-
 /// Picks the frame's animation layers: the parallel `pre_parallel*` layers, the
 /// controller/state-chosen main animation(s), and the parallel `parallel*` layers.
 /// Higher layers override lower ones per bone and channel when sampled.
@@ -600,14 +590,39 @@ pub fn choose<'a>(
         .collect()
 }
 
-/// Manual animation override (the picker's roulette): one layer only.
-pub fn choose_override<'a>(
+/// Picks the frame's layers with an optional manual animation override (the
+/// picker's action list / roulette wheel). YSM's extra animations play on a
+/// dedicated controller layer on top of the normal base/parallel layers; that
+/// matters for models with several outfits, whose base idle/parallel layers
+/// contain the scale-zero channels hiding every outfit except the selected
+/// one. An override layer is therefore appended to the normal layers rather
+/// than replacing them, so it overrides only the bones/channels it animates.
+#[allow(clippy::too_many_arguments)]
+pub fn choose_with_override<'a>(
     anims: &'a AnimFile,
+    controllers: &ControllerFile,
     memory: &mut AnimMemory,
     pose: &PoseInput,
-    name: &str,
-) -> Option<Vec<ActiveLayer<'a>>> {
-    layer_for_override(anims, memory, pose, name)
+    vars: &mut Vars<'_>,
+    now: f64,
+    override_name: Option<&str>,
+) -> Vec<ActiveLayer<'a>> {
+    let mut layers = choose(anims, controllers, memory, pose, vars, now);
+    let Some(name) = override_name else {
+        memory.override_name.clear();
+        return layers;
+    };
+    let Some(animation) = anim_lookup(anims, name) else {
+        memory.override_name.clear();
+        return layers;
+    };
+    if memory.override_name != animation.name {
+        memory.override_name = animation.name.clone();
+        memory.override_start = pose.age;
+    }
+    let tick = tick_for(animation, (pose.age - memory.override_start).max(0.0));
+    layers.push(ActiveLayer { animation, tick });
+    layers
 }
 
 fn bone_matrix(bone: &Bone, rot: [f32; 3], pos: [f32; 3], scale: [f32; 3]) -> Affine {

@@ -59,15 +59,18 @@ fn choose_animation<'a>(
     now: f64,
     override_name: Option<&str>,
 ) -> Vec<render::ActiveLayer<'a>> {
-    if let Some(name) = override_name {
-        if let Some(layers) = render::choose_override(&entry.anims, memory, pose, name) {
-            return layers;
-        }
-    }
     let values = render::base_vars(pose, pose.age - memory.start);
     let mut vars = molang::Vars::new(&values);
     render::apply_extra_vars(&mut vars, pose);
-    render::choose(&entry.anims, &entry.controllers, memory, pose, &mut vars, now)
+    render::choose_with_override(
+        &entry.anims,
+        &entry.controllers,
+        memory,
+        pose,
+        &mut vars,
+        now,
+        override_name,
+    )
 }
 
 /// The animated top-left model (`RenderFirstPlayerBackground`).
