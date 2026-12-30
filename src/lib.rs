@@ -93,6 +93,9 @@ struct State {
     dirty: bool,
     /// Live pose diagnostics for the menu's debug line: (age, walk_speed, on_ground, anim name, tick).
     pose_debug: Option<(f64, f32, bool, String, f64)>,
+    /// Full pose of the local player's latest world render, so the menu's
+    /// preview uses exactly the same animation/state as the body in the world.
+    preview_pose: Option<render::PoseInput>,
     /// The preview image the GUI atlas holds: (model id, texture index, width, height).
     preview_uploaded: Option<(String, usize, u32, u32)>,
     /// Static model-grid thumbnails for the visible cards (one slot per card).
@@ -141,6 +144,7 @@ impl ysm_commands::CommandState for State {
         self.selected = Some(model.to_owned());
         self.texture_index = texture;
         self.settings.insert("enabled".to_owned(), true);
+        self.anim_override = None;
         self.dirty = true;
     }
     fn mark_reload(&mut self) {
@@ -178,6 +182,7 @@ impl Default for State {
             saved_at: 0,
             dirty: false,
             pose_debug: None,
+            preview_pose: None,
             preview_uploaded: None,
             card_previews: (0..CARDS_VISIBLE).map(|_| None).collect(),
             pose_history: Vec::new(),
@@ -1170,6 +1175,7 @@ fn select_model(state: &mut State, id: &str) {
     // Picking a model is an explicit request to use it; if rendering was
     // switched off in the settings tab, turn it back on so the click works.
     state.settings.insert("enabled".to_owned(), true);
+    state.anim_override = None;
     if state.selected.as_deref() != Some(id) {
         state.selected = Some(id.to_owned());
         state.texture_index = 0;
@@ -1186,6 +1192,7 @@ fn cycle_texture(state: &mut State) {
         .map_or(0, |model| model.textures.len());
     if count > 0 {
         state.settings.insert("enabled".to_owned(), true);
+        state.anim_override = None;
         state.texture_index = (state.texture_index + 1) % count;
         state.dirty = true;
     }
@@ -1503,6 +1510,9 @@ impl Hooks for Ysm {
         let Some(state) = guard.as_mut() else {
             return Flow::Continue;
         };
+        if event.who.local {
+            state.preview_pose = Some(pose.clone());
+        }
         let Some(model_id) = state.selected.as_deref() else {
             return Flow::Continue;
         };

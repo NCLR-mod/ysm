@@ -112,6 +112,7 @@ pub struct PhysicsBank {
     springs: HashMap<String, Spring>,
     chains: Vec<Chain>,
     groups: HashMap<String, CollisionGroup>,
+    last_age: Option<f64>,
 }
 
 fn num(value: Option<&Value>, key: &str, default: f64) -> f64 {
@@ -253,6 +254,18 @@ impl PhysicsBank {
 
     /// One JSON line describing the current state, for offline recording and
     /// diagnostic comparison (collision proxies, chain angles, loads).
+    /// Steps using real frame delta from the entity's render age (ticks), so a
+    /// persistent world physics bank stays stable at any frame rate; the first
+    /// call only records the age, and a reset clock restarts without a jump.
+    pub fn step_at_age(&mut self, target: &dyn Fn(&str) -> f64, age: f64) -> Vec<(String, f64)> {
+        let dt = match self.last_age {
+            Some(previous) if age >= previous => ((age - previous) / 20.0).clamp(0.0, 0.1),
+            _ => 0.0,
+        };
+        self.last_age = Some(age);
+        self.step(target, dt)
+    }
+
     pub fn snapshot(&self, tick: f64) -> Value {
         let springs: serde_json::Map<String, Value> = self
             .springs

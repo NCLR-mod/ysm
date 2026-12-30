@@ -118,10 +118,10 @@ pub fn base_vars(pose: &PoseInput, tick: f64) -> Vec<(&'static str, f64)> {
     let swimming = pose_lower.eq_ignore_ascii_case("swimming") || pose.in_water;
     let crouching = pose.crouching || pose_lower.eq_ignore_ascii_case("crouching");
     let using = pose.using_item;
-    let armor = (pose.has_helmet as u8
-        + pose.has_chest_plate as u8
-        + pose.has_leggings as u8
-        + pose.has_boots as u8) as f64;
+    // Vanilla armour layers are hidden while a custom model is active, so the
+    // model's own outfit must stay complete: feeding real armour flags makes
+    // models like 金色之暗 hide their clothes pieces and leave a bare body.
+    let armor = 0.0;
     let flag = |value: bool| if value { 1.0 } else { 0.0 };
     vec![
         ("query.anim_time", tick / 20.0),
@@ -154,10 +154,10 @@ pub fn base_vars(pose: &PoseInput, tick: f64) -> Vec<(&'static str, f64)> {
         ("ysm.head_yaw", f64::from(clamped_yaw)),
         ("ysm.head_pitch", f64::from(-pose.pitch)),
         ("ysm.hurt_time", f64::from(pose.hurt_time)),
-        ("ysm.has_helmet", flag(pose.has_helmet)),
-        ("ysm.has_chest_plate", flag(pose.has_chest_plate)),
-        ("ysm.has_leggings", flag(pose.has_leggings)),
-        ("ysm.has_boots", flag(pose.has_boots)),
+        ("ysm.has_helmet", 0.0),
+        ("ysm.has_chest_plate", 0.0),
+        ("ysm.has_leggings", 0.0),
+        ("ysm.has_boots", 0.0),
         ("ysm.armor_value", armor * 2.0),
         ("ysm.is_sneaking", flag(crouching)),
         ("ysm.is_sprinting", flag(pose.sprinting)),
@@ -547,12 +547,21 @@ pub fn root_indices(model: &Model, names: &[&str], contains: bool) -> Vec<usize>
 
 /// Maps a model-space point into the entity frame used by `draw`'s quad calls.
 pub fn frame_point(model: &Model, p: [f32; 3]) -> [f32; 3] {
+    // YSM's IGeoRenderer.renderEarly scales x/z by heightScale and y by
+    // widthScale (its local variables are swapped), so mirror that order here.
     let (ws, hs) = (model.width_scale, model.height_scale);
-    [-p[0] * ws, p[1] * hs + 0.01, -p[2] * ws]
+    [-p[0] * hs, p[1] * ws + 0.01, -p[2] * hs]
 }
 
 fn is_molang_bone(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case("molang")
+}
+
+/// `parallel0..7` are the additive post layers in YSM's ParallelProcessor;
+/// `pre_parallel*` use normal replace semantics.
+fn is_additive_parallel(name: &str) -> bool {
+    let short = name.rsplit(['/', ':']).next().unwrap_or(name);
+    short.to_ascii_lowercase().starts_with("parallel")
 }
 
 fn strip_trailing_digits(text: &str) -> &str {
@@ -665,8 +674,7 @@ pub fn bone_matrices(
     let values = base_vars(pose, primary_tick);
     let mut vars = Vars::new(&values);
     if !physics.is_empty() {
-        let dt = (pose.age / 20.0).min(0.1);
-        let stepped = physics.step(&|name| vars.get(name), dt);
+        let stepped = physics.step_at_age(&|name| vars.get(name), pose.age);
         for (name, value) in stepped {
             vars.set(&format!("variable.{name}"), value);
             vars.set(&name, value);
@@ -702,10 +710,12 @@ pub fn bone_matrices(
         }
     }
 
-    // Then sample real bone channels from lowest to highest priority: a later
-    // layer replaces an earlier layer only for the channels it actually sets.
+    // Then sample real bone channels from lowest to highest priority. Earlier
+    // layers replace only the channels they set, except YSM's post-`parallel*`
+    // layers whose rotations are additive on top of the base animation.
     let lookup = BoneLookup::new(model);
     for layer in layers {
+        let additive_rotation = is_additive_parallel(&layer.animation.name);
         vars.set("query.anim_time", layer.tick / 20.0);
         vars.set("query.state_time", layer.tick / 20.0);
         for bone_anim in &layer.animation.bones {
@@ -716,7 +726,16 @@ pub fn bone_matrices(
                 continue;
             };
             if !bone_anim.rotation.is_empty() {
-                rotations[index] = bone_anim.rotation.sample(layer.tick, true, &mut vars);
+                let sample = bone_anim.rotation.sample(layer.tick, true, &mut vars);
+                if additive_rotation && has_rotation[index] {
+                    rotations[index] = [
+                        rotations[index][0] + sample[0],
+                        rotations[index][1] + sample[1],
+                        rotations[index][2] + sample[2],
+                    ];
+                } else {
+                    rotations[index] = sample;
+                }
                 has_rotation[index] = true;
             }
             if !bone_anim.position.is_empty() {
@@ -753,11 +772,9 @@ pub fn bone_matrices(
         } else {
             [1.0; 3]
         };
-        if bone.name.eq_ignore_ascii_case("head") {
-            rot[0] += (-pose.pitch).to_radians();
-            rot[1] += (-pose.head_yaw.clamp(-85.0, 85.0)).to_radians();
-        }
-        let collapsed = scale.iter().any(|component| component.abs() < 1.0e-4);
+        // GeckoLib collapses a bone only when all three scale axes are zero;
+        // single-axis flattening still renders as a flat sheet.
+        let collapsed = scale.iter().all(|component| component.abs() < 1.0e-4);
         let parent_visible = bone.parent.map_or(true, |parent| visible[parent]);
         visible[index] = parent_visible && !collapsed;
         let local = bone_matrix(bone, rot, pos, scale);

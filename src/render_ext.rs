@@ -28,6 +28,9 @@ fn active<'a>(models: &'a [ModelEntry], active: &Option<crate::ActiveTextures>) 
 /// a handle, so the pose comes from the world render's latest diagnostics when
 /// available and otherwise falls back to a clock-driven idle.
 pub fn player_pose(host: &dyn ClientHost, state: &crate::State) -> PoseInput {
+    if let Some(pose) = state.preview_pose.as_ref() {
+        return pose.clone();
+    }
     let (age, walk_speed, on_ground) = state
         .pose_debug
         .as_ref()
