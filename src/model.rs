@@ -313,6 +313,7 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
         let mut controllers = crate::controller::ControllerFile::default();
         let mut physics = crate::physics::PhysicsBank::default();
         attach_extras(&container.files, &mut geo, &mut controllers, &mut physics);
+        controllers.controllers.extend(content.controllers.controllers);
         let display = if geo.name.is_empty() {
             id.to_owned()
         } else {
@@ -324,8 +325,8 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
             geo,
             anims,
             textures,
-            controllers: crate::controller::ControllerFile::default(),
-            physics: crate::physics::PhysicsBank::default(),
+            controllers,
+            physics,
         });
     }
     if container.version == 4 {
@@ -356,8 +357,8 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
             geo,
             anims,
             textures,
-            controllers: crate::controller::ControllerFile::default(),
-            physics: crate::physics::PhysicsBank::default(),
+            controllers: controllers,
+            physics: physics,
         });
     }
     return load_files(id, container.files);
@@ -417,7 +418,7 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
         geo,
         anims,
         textures,
-        controllers: crate::controller::ControllerFile::default(),
-        physics: crate::physics::PhysicsBank::default(),
+        controllers,
+        physics,
     })
 }

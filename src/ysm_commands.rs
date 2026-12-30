@@ -151,8 +151,9 @@ pub fn run(host: &mut dyn ClientHost, state: &mut dyn CommandState, line: &str) 
                 return true;
             }
             let pose = PoseInput {
-                age: 0.0, head_yaw: 0.0, pitch: 0.0, body_yaw: 0.0, walk_speed: 0.0,
-                walk_position: 0.0, hurt_time: 0, death_time: 0, on_ground: true,
+                age: 0.0,
+                on_ground: true,
+                ..PoseInput::default()
             };
             say(host, format!("{arg} = {}", f64::from(render::eval_condition(arg, &pose, 0.0))));
         }

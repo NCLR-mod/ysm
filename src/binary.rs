@@ -6,6 +6,7 @@
 //! texture rectangle that reproduces the exact per-corner sampling.
 
 use crate::anim::{AnimFile, Animation, BoneAnim, Channel, Easing, Frame, ValueSource};
+use crate::controller::{Controller, ControllerFile, State, Transition};
 use crate::geo::{Bone, Cube, Model, Quad};
 use crate::molang;
 use crate::model::Texture;
@@ -321,12 +322,16 @@ fn parse_animations(reader: &mut Reader<'_>, format: u32) -> Result<AnimFile, St
     Ok(file)
 }
 
-/// Skips one animation controller stream (`ParseAnimationControllers`); the mod plays
-/// animations directly and does not evaluate controllers, but the stream must stay aligned.
-/// The stream is a single `ParseAnimationControllers` blob: `animCount` then per
-/// animation `name`, `initial state` and its state list.
+/// Reads one animation controller stream (`ParseAnimationControllers`).
+fn parse_controllers(reader: &mut Reader<'_>, format: u32) -> Result<ControllerFile, String> {
+    let mut file = ControllerFile::default();
+    parse_controllers_body(reader, format, &mut file)?;
+    Ok(file)
+}
+
+/// Keeps a stream aligned when the caller only needs to skip it.
 fn skip_controllers(reader: &mut Reader<'_>, format: u32) -> Result<(), String> {
-    skip_controllers_body(reader, format)
+    parse_controllers(reader, format).map(|_| ())
 }
 
 /// Reads one embedded image (`ParseSpecialImage`).
@@ -937,60 +942,77 @@ fn animation_model_name_legacy(model_id: u32) -> String {
         .unwrap_or_else(|| format!("unk_{model_id}"))
 }
 
-/// Skips the animation-controller section of a legacy container: format <= 15 names every
+/// Reads the animation-controller section of a legacy container: format <= 15 names every
 /// controller `controller` and guards it with a presence flag instead of a name hash pair.
-fn skip_controllers_legacy(reader: &mut Reader<'_>, format: u32) -> Result<(), String> {
+fn parse_controllers_legacy(reader: &mut Reader<'_>, format: u32) -> Result<ControllerFile, String> {
     let count = reader.u32()?;
+    let mut file = ControllerFile::default();
     for _ in 0..count {
         if format <= 15 {
             if !reader.flag()? {
                 continue;
             }
         } else {
-            reader.string()?; // name
-            reader.string()?; // hash
+            let _name = reader.string()?;
+            let _hash = reader.string()?;
         }
-        skip_controllers_body(reader, format)?;
+        parse_controllers_body(reader, format, &mut file)?;
     }
-    Ok(())
+    Ok(file)
 }
 
-/// The per-controller body shared by the modern and legacy layouts.
-fn skip_controllers_body(reader: &mut Reader<'_>, format: u32) -> Result<(), String> {
+/// Reads one animation-controller body shared by the modern and legacy layouts.
+/// A state lists its animations as `(name, condition)` pairs; the condition is
+/// kept out of the animation list (YSM plays the animation for the state).
+fn parse_controllers_body(
+    reader: &mut Reader<'_>,
+    format: u32,
+    file: &mut ControllerFile,
+) -> Result<(), String> {
     let count = reader.u32()?;
     for _ in 0..count {
-        reader.string()?; // animation name
-        reader.string()?; // initial state
+        let controller_name = reader.string()?;
+        let mut initial_state = reader.string()?;
         let states = reader.u32()?;
+        let mut list = Vec::with_capacity(states as usize);
         for _ in 0..states {
-            let _state_name = reader.string()?;
+            let state_name = reader.string()?;
             let animations = reader.u32()?;
+            let mut names = Vec::with_capacity(animations as usize);
             for _ in 0..animations {
-                reader.string()?;
-                reader.string()?;
+                let name = reader.string()?;
+                let _condition = reader.string()?;
+                if !name.is_empty() {
+                    names.push(name);
+                }
             }
             let transitions = reader.u32()?;
+            let mut edges = Vec::with_capacity(transitions as usize);
             for _ in 0..transitions {
-                reader.string()?;
-                reader.string()?;
+                let to = reader.string()?;
+                let condition = reader.string()?;
+                edges.push(Transition::build(to, condition));
             }
-            let on_entry = reader.u32()?;
-            for _ in 0..on_entry {
-                reader.string()?;
+            let on_entry_count = reader.u32()?;
+            let mut on_entry = Vec::with_capacity(on_entry_count as usize);
+            for _ in 0..on_entry_count {
+                on_entry.push(reader.string()?);
             }
-            let on_exit = reader.u32()?;
-            for _ in 0..on_exit {
-                reader.string()?;
+            let on_exit_count = reader.u32()?;
+            let mut on_exit = Vec::with_capacity(on_exit_count as usize);
+            for _ in 0..on_exit_count {
+                on_exit.push(reader.string()?);
             }
-            if reader.flag()? {
-                reader.f32()?; // blend_transition
+            let blend_transition = if reader.flag()? {
+                f64::from(reader.f32()?)
             } else {
                 let blend_transitions = reader.u32()?;
                 for _ in 0..blend_transitions {
                     reader.f32()?;
                     reader.f32()?;
                 }
-            }
+                0.0
+            };
             if reader.flag()? {
                 // blend_via_shortest_path
             }
@@ -1000,7 +1022,26 @@ fn skip_controllers_body(reader: &mut Reader<'_>, format: u32) -> Result<(), Str
                     reader.string()?;
                 }
             }
+            list.push(State {
+                name: state_name,
+                animations: names,
+                transitions: edges,
+                blend_transition,
+                on_entry,
+                on_exit,
+            });
         }
+        if initial_state.is_empty() || !list.iter().any(|state| state.name == initial_state) {
+            initial_state = list
+                .first()
+                .map(|state| state.name.clone())
+                .unwrap_or_else(|| "default".into());
+        }
+        file.controllers.push(Controller {
+            name: controller_name,
+            initial_state,
+            states: list,
+        });
     }
     Ok(())
 }
@@ -1045,6 +1086,7 @@ fn parse_legacy(reader: &mut Reader<'_>, format: u32) -> Result<V3Content, Strin
     let mut textures: Vec<Texture> = Vec::new();
     let mut models: Vec<(String, Model)> = Vec::new();
     let mut anims: Vec<(String, AnimFile)> = Vec::new();
+    let mut controllers = ControllerFile::default();
     let mut meta = Meta::default();
 
     let features = reader.u32()?;
@@ -1081,7 +1123,7 @@ fn parse_legacy(reader: &mut Reader<'_>, format: u32) -> Result<V3Content, Strin
     }
 
     if format > 9 {
-        skip_controllers_legacy(reader, format)?;
+        controllers = parse_controllers_legacy(reader, format)?;
         let table = reader.u32()?;
         for _ in 0..table {
             reader.string()?;
@@ -1167,6 +1209,7 @@ fn parse_legacy(reader: &mut Reader<'_>, format: u32) -> Result<V3Content, Strin
         meta,
         models,
         anims,
+        controllers,
         textures,
     })
 }
@@ -1176,6 +1219,7 @@ pub struct V3Content {
     pub meta: Meta,
     pub models: Vec<(String, Model)>,
     pub anims: Vec<(String, AnimFile)>,
+    pub controllers: ControllerFile,
     pub textures: Vec<Texture>,
 }
 
@@ -1195,6 +1239,7 @@ pub fn parse(plain: &[u8]) -> Result<V3Content, String> {
     let mut textures: Vec<Texture> = Vec::new();
     let mut models: Vec<(String, Model)> = Vec::new();
     let mut anims: Vec<(String, AnimFile)> = Vec::new();
+    let mut controller_file = ControllerFile::default();
     let mut meta = Meta::default();
 
     // Sound, function and language files precede the sub entities at every
@@ -1253,7 +1298,8 @@ pub fn parse(plain: &[u8]) -> Result<V3Content, String> {
                     reader.string()?; // name
                     reader.string()?; // hash
                 }
-                stage("controllers", skip_controllers(&mut reader, format))?;
+                let parsed = stage("controllers", parse_controllers(&mut reader, format))?;
+                controller_file.controllers.extend(parsed.controllers);
             }
             stage("textures", parse_texture_files(&mut reader, &mut textures, format))?;
             let model_count = reader.u32()?;
@@ -1286,6 +1332,7 @@ pub fn parse(plain: &[u8]) -> Result<V3Content, String> {
         meta,
         models,
         anims,
+        controllers: controller_file,
         textures,
     })
 }

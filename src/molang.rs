@@ -54,17 +54,35 @@ impl<'a> Vars<'a> {
             locals: HashMap::new(),
         }
     }
-    pub(crate) fn get(&self, name: &str) -> f64 {
-        if let Some(v) = self.locals.get(name) {
+    pub fn get(&self, name: &str) -> f64 {
+        let name = canonical(name);
+        if let Some(v) = self.locals.get(&name) {
             return *v;
         }
         self.values
             .iter()
-            .find(|(key, _)| *key == name)
+            .find(|(key, _)| canonical(key) == name)
             .map_or(0.0, |(_, v)| *v)
     }
     pub(crate) fn set(&mut self, name: &str, value: f64) {
-        self.locals.insert(name.to_owned(), value);
+        self.locals.insert(canonical(name), value);
+    }
+}
+
+/// Canonical Molang variable name: lowercase, with the short aliases
+/// `q.`/`v.`/`c.`/`t.` expanded so assignments and reads always agree.
+pub(crate) fn canonical(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("query.").or_else(|| lower.strip_prefix("q.")) {
+        format!("query.{rest}")
+    } else if let Some(rest) = lower.strip_prefix("variable.").or_else(|| lower.strip_prefix("v.")) {
+        format!("variable.{rest}")
+    } else if let Some(rest) = lower.strip_prefix("ctrl.").or_else(|| lower.strip_prefix("c.")) {
+        format!("ctrl.{rest}")
+    } else if let Some(rest) = lower.strip_prefix("temp.").or_else(|| lower.strip_prefix("t.")) {
+        format!("temp.{rest}")
+    } else {
+        lower
     }
 }
 
@@ -363,7 +381,7 @@ impl Program {
             match stmt {
                 Stmt::Assign(name, expr) => {
                     let value = eval_expr(expr, vars);
-                    vars.locals.insert(name.clone(), value);
+                    vars.locals.insert(canonical(name), value);
                     last = value;
                 }
                 Stmt::Return(expr) => return eval_expr(expr, vars),

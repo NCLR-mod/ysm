@@ -32,12 +32,13 @@ mod sources;
 
 use mod_api::{
     ClientHost, ClientTickPreEvent, ConfigPath, DataFileImport,
-    DynamicTextureError, Flow, GuiEntity, GuiEntityLook, GuiEntityView, Hooks, Identifier,
+    DynamicTextureError, EquipmentSlot, Flow, GuiEntity, GuiEntityLook, GuiEntityView, Host, Hooks, Identifier,
     KeyRegistration, Registrar, RegistrationContext, RenderHandEvent, RenderPlayerPreEvent,
     ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
     ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
     ScreenRenderPostEvent, SettingSpec, Text,
 };
+use mod_api::prelude::*;
 use mod_api::client::widgets::{Button, Outcome, TextField, Widgets, WidgetId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -197,8 +198,8 @@ fn pref_bool(state: &State, host: &dyn ClientHost, key: &str, default: bool) -> 
         .unwrap_or(default)
 }
 
-/// Picks the animation for a frame, honouring the roulette's manual override
-/// when the model has that animation.
+/// Picks the animation layers for a frame, honouring the roulette's manual
+/// override when the model has that animation.
 fn choose_with_override<'a>(
     entry: &'a model::ModelEntry,
     memory: &mut render::AnimMemory,
@@ -206,21 +207,63 @@ fn choose_with_override<'a>(
     vars: &mut crate::molang::Vars<'_>,
     now: f64,
     override_name: Option<&str>,
-) -> Option<(&'a crate::anim::Animation, f64)> {
-    if let Some(anim) = override_name.and_then(|name| entry.anims.get(name)) {
-        if memory.name != anim.name {
-            memory.name = anim.name.clone();
-            memory.start = pose.age;
+) -> Vec<render::ActiveLayer<'a>> {
+    if let Some(name) = override_name {
+        if let Some(layers) = render::choose_override(&entry.anims, memory, pose, name) {
+            return layers;
         }
-        let mut tick = (pose.age - memory.start).max(0.0);
-        if anim.looping && anim.length > 0.0 {
-            tick %= anim.length;
-        } else if tick > anim.length {
-            tick = anim.length;
-        }
-        return Some((anim, tick));
     }
     render::choose(&entry.anims, &entry.controllers, memory, pose, vars, now)
+}
+
+/// Builds the full pose/state snapshot for a rendered player from the render
+/// event's MobRender plus the client's entity, living and equipment queries.
+fn player_pose(host: &dyn ClientHost, player: &mod_api::MobRender<'_>) -> render::PoseInput {
+    let mut pose = render::PoseInput {
+        age: f64::from(player.age),
+        head_yaw: player.head_yaw,
+        pitch: player.pitch,
+        body_yaw: player.body_yaw,
+        walk_speed: player.walk_speed,
+        walk_position: player.walk_position,
+        hurt_time: player.hurt_time,
+        death_time: player.death_time,
+        on_ground: player.on_ground,
+        ..render::PoseInput::default()
+    };
+    let Some(entity) = host.entity(player.id) else {
+        return pose;
+    };
+    if let Some(pose_name) = entity.pose(host) {
+        pose.pose = pose_name;
+    }
+    pose.sprinting = entity.is_sprinting(host).unwrap_or(false);
+    pose.crouching = entity.is_crouching(host).unwrap_or(false);
+    pose.sitting = entity.is_sitting(host).unwrap_or(false);
+    pose.in_water = entity.is_in_water(host).unwrap_or(false);
+    if let Some(living) = host.living(entity) {
+        pose.gliding = living.is_gliding(host).unwrap_or(false);
+        pose.sleeping = living.is_sleeping(host).unwrap_or(false);
+        pose.sitting |= living.is_in_sitting_pose(host).unwrap_or(false);
+        pose.climbing = living.is_climbing(host).unwrap_or(false);
+        pose.jumping = living.is_jumping(host).unwrap_or(false);
+        pose.health = living.health(host).unwrap_or(20.0);
+        pose.has_helmet = living.equipment(host, EquipmentSlot::Head).is_some();
+        pose.has_chest_plate = living.equipment(host, EquipmentSlot::Chest).is_some();
+        pose.has_leggings = living.equipment(host, EquipmentSlot::Legs).is_some();
+        pose.has_boots = living.equipment(host, EquipmentSlot::Feet).is_some();
+        let remaining = living.item_use_remaining(host).unwrap_or(0);
+        pose.using_item = remaining > 0;
+    }
+    if let Some(vehicle) = entity.vehicle(host) {
+        pose.riding = true;
+        if let Some(kind) = vehicle.kind(host) {
+            let kind_id = kind.id(host).to_ascii_lowercase();
+            pose.riding_boat = kind_id.contains("boat") || kind_id.contains("raft");
+            pose.riding_pig = kind_id.contains("pig");
+        }
+    }
+    pose
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -302,7 +345,7 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
         (
             preview::render(
                 &entry.geo,
-                animation,
+                &animation,
                 &pose,
                 &mut physics,
                 rgba,
@@ -1229,17 +1272,7 @@ impl Hooks for Ysm {
             return Flow::Continue;
         }
         let player = event.player;
-        let pose = render::PoseInput {
-            age: f64::from(player.age),
-            head_yaw: player.head_yaw,
-            pitch: player.pitch,
-            body_yaw: player.body_yaw,
-            walk_speed: player.walk_speed,
-            walk_position: player.walk_position,
-            hurt_time: player.hurt_time,
-            death_time: player.death_time,
-            on_ground: player.on_ground,
-        };
+        let pose = player_pose(host, &player);
         let mut guard = STATE.lock().unwrap_or_else(|error| error.into_inner());
         let Some(state) = guard.as_mut() else {
             return Flow::Continue;
@@ -1267,12 +1300,17 @@ impl Hooks for Ysm {
         let values = render::base_vars(&pose, pose.age - memory.start);
         let mut vars = crate::molang::Vars::new(&values);
         let animation = choose_with_override(entry, memory, &pose, &mut vars, now as f64, state.anim_override.as_deref());
+        let frame_tick = animation
+            .iter()
+            .find(|layer| layer.animation.name == memory.name)
+            .or_else(|| animation.first())
+            .map_or(0.0, |layer| layer.tick);
         state.pose_debug = Some((
             pose.age,
             pose.walk_speed,
             pose.on_ground,
             memory.name.clone(),
-            animation.map_or(0.0, |(_, tick)| tick),
+            frame_tick,
         ));
         // Log the pose twice a second: the player cannot read the menu's debug
         // line while walking, but the log captures the walk afterward.
@@ -1289,14 +1327,14 @@ impl Hooks for Ysm {
         }
         let cues = render::draw(
             &entry.geo,
-            animation,
+            &animation,
             &pose,
             &sprite,
             mirror.as_deref(),
             &mut memory.physics,
             &mut *event.draw,
         );
-        memory.last_tick = animation.map_or(0.0, |(_, tick)| tick);
+        memory.last_tick = frame_tick;
         let record = state
             .settings
             .get("physics_rec")

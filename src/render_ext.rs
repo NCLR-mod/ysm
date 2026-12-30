@@ -36,38 +36,26 @@ pub fn player_pose(host: &dyn ClientHost, state: &crate::State) -> PoseInput {
         });
     PoseInput {
         age,
-        head_yaw: 0.0,
-        pitch: 0.0,
-        body_yaw: 0.0,
         walk_speed,
         walk_position: (age * f64::from(walk_speed)) as f32,
-        hurt_time: 0,
-        death_time: 0,
         on_ground,
+        ..PoseInput::default()
     }
 }
 
-/// Picks the animation for an overlay using the same controller/interpolation
-/// logic as the world player render.
+/// Picks the animation layers for an overlay using the same controller,
+/// parallel-layer and interpolation logic as the world player render.
 fn choose_animation<'a>(
     entry: &'a ModelEntry,
     memory: &mut render::AnimMemory,
     pose: &PoseInput,
     now: f64,
     override_name: Option<&str>,
-) -> Option<(&'a crate::anim::Animation, f64)> {
-    if let Some(anim) = override_name.and_then(|name| entry.anims.get(name)) {
-        if memory.name != anim.name {
-            memory.name = anim.name.clone();
-            memory.start = pose.age;
+) -> Vec<render::ActiveLayer<'a>> {
+    if let Some(name) = override_name {
+        if let Some(layers) = render::choose_override(&entry.anims, memory, pose, name) {
+            return layers;
         }
-        let mut tick = (pose.age - memory.start).max(0.0);
-        if anim.looping && anim.length > 0.0 {
-            tick %= anim.length;
-        } else if tick > anim.length {
-            tick = anim.length;
-        }
-        return Some((anim, tick));
     }
     let values = render::base_vars(pose, pose.age - memory.start);
     let mut vars = molang::Vars::new(&values);
@@ -112,7 +100,7 @@ pub fn background(
         draw.scale([0.32, 0.32, 0.32]);
         render::draw_bones(
             &entry.geo,
-            animation,
+            &animation,
             &pose,
             &active.sprite,
             active.mirror.as_deref(),
@@ -131,7 +119,7 @@ pub fn background(
         draw.translate([0.0, -1.5, 0.0]);
         render::draw_bones(
             &entry.geo,
-            animation,
+            &animation,
             &pose,
             &active.sprite,
             active.mirror.as_deref(),
@@ -178,7 +166,7 @@ pub fn arm(
     draw.scale([-1.0, -1.0, 1.0]);
     render::draw_bones(
         &entry.geo,
-        animation,
+        &animation,
         &pose,
         &active.sprite,
         active.mirror.as_deref(),

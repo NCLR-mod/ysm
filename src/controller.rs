@@ -14,6 +14,18 @@ pub struct Transition {
     program: Option<molang::Program>,
 }
 
+impl Transition {
+    /// Builds a transition and compiles its Molang condition once.
+    pub fn build(to: String, condition: String) -> Self {
+        let program = compile_condition(&condition);
+        Self {
+            to,
+            condition,
+            program,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct State {
     pub name: String,
@@ -65,8 +77,16 @@ fn strings(value: Option<&Value>) -> Vec<String> {
         .and_then(Value::as_array)
         .map(|list| {
             list.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
+                .filter_map(|item| match item {
+                    Value::String(text) if !text.is_empty() => Some(text.clone()),
+                    Value::Object(map) => map
+                        .get("name")
+                        .or_else(|| map.get("animation"))
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned),
+                    _ => None,
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -92,11 +112,7 @@ impl ControllerFile {
                         let Some(obj) = entry.as_object() else { continue };
                         for (to, condition) in obj {
                             let Some(cond) = condition.as_str() else { continue };
-                            transitions.push(Transition {
-                                to: to.clone(),
-                                condition: cond.to_owned(),
-                                program: compile_condition(cond),
-                            });
+                            transitions.push(Transition::build(to.clone(), cond.to_owned()));
                         }
                     }
                 }
@@ -112,9 +128,12 @@ impl ControllerFile {
                     on_exit: strings(state.get("on_exit")),
                 });
             }
-            let initial_state = list
-                .first()
-                .map(|s| s.name.clone())
+            let initial_state = holder
+                .get("initial_state")
+                .and_then(Value::as_str)
+                .filter(|name| list.iter().any(|state| state.name == *name))
+                .map(str::to_owned)
+                .or_else(|| list.first().map(|s| s.name.clone()))
                 .unwrap_or_else(|| "default".into());
             controllers.push(Controller {
                 name: name.clone(),

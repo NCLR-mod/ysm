@@ -7,7 +7,6 @@
 //! current animation's bone matrices are rasterised (orthographic front-quarter
 //! view, painter-sorted textured quads, one Lambert term) so the preview moves.
 
-use crate::anim::Animation;
 use crate::geo::Model;
 use crate::math::Affine;
 use crate::physics::PhysicsBank;
@@ -19,7 +18,7 @@ use crate::render::{self, PoseInput};
 /// shade by a fixed light; quads without a texture come out warm gray.
 pub fn render(
     model: &Model,
-    animation: Option<(&Animation, f64)>,
+    layers: &[render::ActiveLayer],
     pose: &PoseInput,
     physics: &mut PhysicsBank,
     rgba: Option<(&[u8], u32, u32)>,
@@ -27,7 +26,7 @@ pub fn render(
     out_h: u32,
 ) -> Vec<u8> {
     // The same bone matrices as world rendering, so the preview animates.
-    let (world, _) = render::bone_matrices(model, animation, pose, physics);
+    let (world, visible, _) = render::bone_matrices(model, layers, pose, physics);
 
     // Gather the view-space quads: (corner xy in view units, view z, uv rect).
     struct ViewQuad {
@@ -45,11 +44,21 @@ pub fn render(
     };
     let mut quads: Vec<ViewQuad> = Vec::new();
     for (index, bone) in model.bones.iter().enumerate() {
+        if bone.never_render || !visible.get(index).copied().unwrap_or(true) {
+            continue;
+        }
         for cube in &bone.cubes {
+            let pivot = cube.pivot;
+            let cube_matrix = Affine::translate(pivot[0], pivot[1], pivot[2])
+                .mul(&Affine::rotate_z(cube.rotation[2]))
+                .mul(&Affine::rotate_y(cube.rotation[1]))
+                .mul(&Affine::rotate_x(cube.rotation[0]))
+                .mul(&Affine::translate(-pivot[0], -pivot[1], -pivot[2]));
+            let matrix = world[index].mul(&cube_matrix);
             for quad in &cube.quads {
                 let mut view_corners = [[0.0f32; 3]; 4];
                 for (corner, source) in view_corners.iter_mut().zip(quad.corners) {
-                    *corner = world[index].point(source);
+                    *corner = matrix.point(source);
                 }
                 // The camera looks down -z at the model's front; the model's
                 // face runs along +z, so look from -z with the quarter yaw.
