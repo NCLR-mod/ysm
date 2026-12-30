@@ -8,10 +8,8 @@
 //! quads, one Lambert term) at a resolution close to the screen's physical
 //! pixels so the preview stays crisp.
 //!
-//! Rasterisation is split into small per-tick steps (`RasterJob`) so a large
-//! model (hundreds of bones, tens of thousands of quads) never stalls a client
-//! tick while the menu is open: one tick spends a bounded number of pixels and
-//! the next tick continues where the previous one stopped.
+//! Geometry gathering, stable depth runs and rasterisation are bounded per
+//! tick. All geometry uses the same captured pose.
 
 use crate::geo::Model;
 use crate::math::Affine;
@@ -31,12 +29,16 @@ struct ScreenQuad {
     cost: u32,
 }
 
-/// A prepared preview frame whose quads are rasterised incrementally by
-/// `step`.
+/// A snapshot of one preview pose. Geometry and painter-order work continue
+/// incrementally through `step`; no model geometry is cloned.
 pub struct RasterJob {
     width: u32,
     height: u32,
-    quads: Vec<ScreenQuad>,
+    gather: Option<Gather>,
+    projection: Option<Projection>,
+    quads: Vec<ViewQuad>,
+    sorted_until: usize,
+    heads: std::collections::BinaryHeap<RunHead>,
     next: usize,
     pixels: Vec<u8>,
 }
@@ -50,16 +52,45 @@ impl RasterJob {
         self.height
     }
 
-    /// Rasterises quads until roughly `budget` pixels of bounding-box work
-    /// have been spent (or every quad is done), returning true when finished.
-    pub fn step(&mut self, texture: Option<(&[u8], u32, u32)>, budget: u32) -> bool {
+    /// Advance one bounded geometry/sort/raster slice; true only after all
+    /// pixels are ready. The old image remains published until completion.
+    pub fn step(&mut self, model: &Model, texture: Option<(&[u8], u32, u32)>, budget: u32) -> bool {
+        if let Some(gather) = &mut self.gather {
+            let done = gather.advance(model, &mut self.quads, GEOMETRY_BUDGET);
+            if done {
+                self.projection = gather.projection(self.width, self.height);
+                self.gather = None;
+            }
+            // Stable sort each complete run immediately. Each traversal can
+            // fill at most one new full run, rather than sorting the entire
+            // large rig in a single expensive client tick.
+            while self.quads.len() - self.sorted_until >= GEOMETRY_BUDGET
+                || (done && self.sorted_until < self.quads.len())
+            {
+                let start = self.sorted_until;
+                let end = (start + GEOMETRY_BUDGET).min(self.quads.len());
+                self.quads[start..end].sort_by(depth_order);
+                self.heads.push(RunHead::new(start, end, &self.quads));
+                self.sorted_until = end;
+            }
+            if !done || self.quads.len() > GEOMETRY_BUDGET {
+                return false;
+            }
+        }
         if self.pixels.len() < (self.width as usize) * (self.height as usize) * 4 {
             self.pixels
                 .resize((self.width as usize) * (self.height as usize) * 4, 0);
         }
+        let Some(projection) = self.projection else {
+            return true;
+        };
         let mut spent = 0u32;
-        while self.next < self.quads.len() {
-            let quad = self.quads[self.next];
+        let start = self.next;
+        while self.next - start < GEOMETRY_BUDGET {
+            let Some(head) = self.heads.peek().copied() else {
+                break;
+            };
+            let quad = projection.screen(&self.quads[head.index], self.width, self.height);
             if spent > 0 && spent.saturating_add(quad.cost) > budget {
                 break;
             }
@@ -78,9 +109,16 @@ impl RasterJob {
             };
             frame.quad(&quad.corners, &corner_uvs, quad.shade);
             spent = spent.saturating_add(quad.cost.max(1));
+            if head.index + 1 < head.end {
+                // Replace the head in-place: at most one heap sift per face.
+                *self.heads.peek_mut().expect("nonempty run heap") =
+                    RunHead::new(head.index + 1, head.end, &self.quads);
+            } else {
+                self.heads.pop();
+            }
             self.next += 1;
         }
-        self.next >= self.quads.len()
+        self.heads.is_empty()
     }
 
     pub fn into_pixels(self) -> Vec<u8> {
@@ -103,13 +141,251 @@ pub fn render(
     hidden: Option<&[usize]>,
 ) -> Vec<u8> {
     let mut job = prepare(model, layers, pose, physics, out_w, out_h, hidden);
-    let _ = job.step(rgba, u32::MAX);
+    while !job.step(model, rgba, u32::MAX) {}
     job.into_pixels()
 }
 
-/// Builds the projected, depth-sorted quad list for one preview frame. The
-/// skeletal/Molang evaluation and geometry gather happen here once; the
-/// returned `RasterJob` can then be advanced a little at a time.
+/// Maximum number of geometry traversal units per tick. An empty bone/cube
+/// also costs a unit, so pathological sparse rigs cannot monopolize a tick.
+const GEOMETRY_BUDGET: usize = 2048;
+
+struct ViewQuad {
+    corners: [[f32; 2]; 4],
+    depth: f32,
+    uv: [f32; 4],
+    shade: f32,
+}
+
+// Each run is stable-sorted using the original depth comparison. Earlier runs
+// win equal-depth ties, which is equivalent to stable sort of the whole list.
+fn depth_order(a: &ViewQuad, b: &ViewQuad) -> std::cmp::Ordering {
+    let a = if a.depth.is_nan() {
+        f32::NEG_INFINITY
+    } else {
+        a.depth
+    };
+    let b = if b.depth.is_nan() {
+        f32::NEG_INFINITY
+    } else {
+        b.depth
+    };
+    b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal)
+}
+#[derive(Clone, Copy)]
+struct RunHead {
+    index: usize,
+    end: usize,
+    depth: f32,
+}
+impl RunHead {
+    fn new(index: usize, end: usize, quads: &[ViewQuad]) -> Self {
+        Self {
+            index,
+            end,
+            depth: quads[index].depth,
+        }
+    }
+}
+impl Ord for RunHead {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // NaN cannot represent a drawable depth. Use a deterministic
+        // fallback for malformed input, rather than an invalid heap order.
+        let a = if self.depth.is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            self.depth
+        };
+        let b = if other.depth.is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            other.depth
+        };
+        a.partial_cmp(&b)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| other.index.cmp(&self.index))
+    }
+}
+impl PartialOrd for RunHead {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for RunHead {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for RunHead {}
+
+#[derive(Clone, Copy)]
+struct Projection {
+    scale: f32,
+    centre_x: f32,
+    centre_y: f32,
+}
+
+impl Projection {
+    fn screen(self, quad: &ViewQuad, width: u32, height: u32) -> ScreenQuad {
+        let Self {
+            scale,
+            centre_x,
+            centre_y,
+        } = self;
+        let w_f = width as f32;
+        let h_f = height as f32;
+        let project =
+            |corner: [f32; 2]| [centre_x + corner[0] * scale, centre_y - corner[1] * scale];
+        let corners = [
+            project(quad.corners[0]),
+            project(quad.corners[1]),
+            project(quad.corners[2]),
+            project(quad.corners[3]),
+        ];
+        let mut bx0 = f32::INFINITY;
+        let mut bx1 = f32::NEG_INFINITY;
+        let mut by0 = f32::INFINITY;
+        let mut by1 = f32::NEG_INFINITY;
+        for corner in &corners {
+            bx0 = bx0.min(corner[0]);
+            bx1 = bx1.max(corner[0]);
+            by0 = by0.min(corner[1]);
+            by1 = by1.max(corner[1]);
+        }
+        bx0 = bx0.max(0.0).floor();
+        bx1 = bx1.min(w_f - 1.0).ceil();
+        by0 = by0.max(0.0).floor();
+        by1 = by1.min(h_f - 1.0).ceil();
+        let area = if bx1 >= bx0 && by1 >= by0 {
+            ((bx1 - bx0 + 1.0) * (by1 - by0 + 1.0)) as u32
+        } else {
+            0
+        };
+        ScreenQuad {
+            corners,
+            uv: quad.uv,
+            shade: quad.shade,
+            cost: area.max(8),
+        }
+    }
+}
+
+struct Gather {
+    world: Vec<Affine>,
+    visible: Vec<bool>,
+    blocked: Option<Vec<bool>>,
+    camera: Affine,
+    light: [f32; 3],
+    bone: usize,
+    cube: usize,
+    face: usize,
+    bounds: [f32; 4],
+    matrix: Option<Affine>,
+}
+
+impl Gather {
+    fn advance(&mut self, model: &Model, quads: &mut Vec<ViewQuad>, limit: usize) -> bool {
+        let mut remaining = limit;
+        while self.bone < model.bones.len() && remaining > 0 {
+            let index = self.bone;
+            let bone = &model.bones[index];
+            if bone.never_render
+                || !self.visible.get(index).copied().unwrap_or(true)
+                || self
+                    .blocked
+                    .as_ref()
+                    .is_some_and(|mask| mask.get(index).copied().unwrap_or(false))
+                || self.cube >= bone.cubes.len()
+            {
+                self.bone += 1;
+                self.cube = 0;
+                self.face = 0;
+                self.matrix = None;
+                remaining -= 1;
+                continue;
+            }
+            let cube = &bone.cubes[self.cube];
+            if self.face >= cube.quads.len() {
+                self.cube += 1;
+                self.face = 0;
+                self.matrix = None;
+                remaining -= 1;
+                continue;
+            }
+            let matrix = *self
+                .matrix
+                .get_or_insert_with(|| self.world[index].mul(&cube.matrix()));
+            let quad = view_quad(&cube.quads[self.face], matrix, self.camera, self.light);
+            for corner in &quad.corners {
+                self.bounds[0] = self.bounds[0].min(corner[0]);
+                self.bounds[1] = self.bounds[1].max(corner[0]);
+                self.bounds[2] = self.bounds[2].min(corner[1]);
+                self.bounds[3] = self.bounds[3].max(corner[1]);
+            }
+            quads.push(quad);
+            self.face += 1;
+            remaining -= 1;
+        }
+        self.bone >= model.bones.len()
+    }
+
+    fn projection(&self, out_w: u32, out_h: u32) -> Option<Projection> {
+        let [x_min, x_max, y_min, y_max] = self.bounds;
+        if !x_min.is_finite() {
+            return None;
+        }
+        let (x_span, y_span) = ((x_max - x_min).max(1e-4), (y_max - y_min).max(1e-4));
+        let scale = ((out_w as f32 * 0.86) / x_span).min((out_h as f32 * 0.86) / y_span);
+        let centre_x = out_w as f32 / 2.0 - (x_min + x_max) / 2.0 * scale;
+        let centre_y = out_h as f32 / 2.0 + (y_min + y_max) / 2.0 * scale;
+
+        Some(Projection {
+            scale,
+            centre_x,
+            centre_y,
+        })
+    }
+}
+
+fn view_quad(quad: &crate::geo::Quad, matrix: Affine, camera: Affine, light: [f32; 3]) -> ViewQuad {
+    let mut view = [[0.0f32; 3]; 4];
+    for (corner, source) in view.iter_mut().zip(quad.corners) {
+        let point = matrix.point(source);
+        *corner = camera.point(point);
+    }
+    let a = view[0];
+    let b = view[1];
+    let c = view[2];
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let e = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let n = [
+        d[1] * e[2] - d[2] * e[1],
+        d[2] * e[0] - d[0] * e[2],
+        d[0] * e[1] - d[1] * e[0],
+    ];
+    let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    let normal_view = if length > 1e-9 {
+        [n[0] / length, n[1] / length, n[2] / length]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let dot = normal_view[0] * light[0] + normal_view[1] * light[1] + normal_view[2] * light[2];
+    let shade = 0.45 + 0.55 * dot.clamp(0.0, 1.0);
+    ViewQuad {
+        corners: [
+            [view[0][0], view[0][1]],
+            [view[1][0], view[1][1]],
+            [view[2][0], view[2][1]],
+            [view[3][0], view[3][1]],
+        ],
+        depth: (a[2] + b[2] + c[2] + view[3][2]) * 0.25,
+        uv: quad.uv,
+        shade,
+    }
+}
+
+/// Snapshot a single pose, then gather, sort and rasterise across ticks.
+/// The caller must supply the same immutable geometry for the lifetime of
+/// the job; callers already discard jobs when the model/texture is replaced.
 pub fn prepare(
     model: &Model,
     layers: &[render::ActiveLayer],
@@ -119,154 +395,40 @@ pub fn prepare(
     out_h: u32,
     hidden: Option<&[usize]>,
 ) -> RasterJob {
-    let pixel_bytes = (out_w as usize) * (out_h as usize) * 4;
-    let empty = |quads: Vec<ScreenQuad>| RasterJob {
+    let gather = if out_w == 0 || out_h == 0 {
+        None
+    } else {
+        let (world, visible, _) = render::bone_matrices(model, layers, pose, physics);
+        Some(Gather {
+            world,
+            visible,
+            blocked: hidden.map(|roots| render::subtree_mask(model, roots)),
+            camera: Affine::rotate_y(-25.0f32.to_radians())
+                .mul(&Affine::rotate_x(-5.0f32.to_radians())),
+            light: normalize(LIGHT),
+            bone: 0,
+            cube: 0,
+            face: 0,
+            matrix: None,
+            bounds: [
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ],
+        })
+    };
+    RasterJob {
         width: out_w,
         height: out_h,
-        quads,
+        gather,
+        projection: None,
+        quads: Vec::with_capacity(4096),
+        sorted_until: 0,
+        heads: std::collections::BinaryHeap::new(),
         next: 0,
-        pixels: vec![0u8; pixel_bytes],
-    };
-    if out_w == 0 || out_h == 0 {
-        return empty(Vec::new());
+        pixels: Vec::new(),
     }
-    // The same bone matrices as world rendering, so the preview animates.
-    let (world, visible, _) = render::bone_matrices(model, layers, pose, physics);
-    let blocked = hidden.map(|roots| render::subtree_mask(model, roots));
-
-    struct ViewQuad {
-        corners: [[f32; 2]; 4],
-        depth: f32,
-        uv: [f32; 4],
-        shade: f32,
-    }
-    let yaw = -25.0f32.to_radians();
-    let camera = {
-        // A quarter turn around the model, then a slight look-down.
-        let m = Affine::rotate_y(yaw);
-        m.mul(&Affine::rotate_x(-5.0f32.to_radians()))
-    };
-    let light = normalize(LIGHT);
-    let mut quads: Vec<ViewQuad> = Vec::with_capacity(4096);
-    for (index, bone) in model.bones.iter().enumerate() {
-        if bone.never_render
-            || !visible.get(index).copied().unwrap_or(true)
-            || blocked
-                .as_ref()
-                .is_some_and(|mask| mask.get(index).copied().unwrap_or(false))
-        {
-            continue;
-        }
-        for cube in &bone.cubes {
-            let cube_matrix=cube.matrix();
-            let matrix = world[index].mul(&cube_matrix);
-            for quad in &cube.quads {
-                let mut view = [[0.0f32; 3]; 4];
-                for (corner, source) in view.iter_mut().zip(quad.corners) {
-                    let point = matrix.point(source);
-                    *corner = camera.point(point);
-                }
-                let a = view[0];
-                let b = view[1];
-                let c = view[2];
-                let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-                let e = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-                let n = [
-                    d[1] * e[2] - d[2] * e[1],
-                    d[2] * e[0] - d[0] * e[2],
-                    d[0] * e[1] - d[1] * e[0],
-                ];
-                let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-                let normal_view = if length > 1e-9 {
-                    [n[0] / length, n[1] / length, n[2] / length]
-                } else {
-                    [0.0, 0.0, 1.0]
-                };
-                let dot = normal_view[0] * light[0]
-                    + normal_view[1] * light[1]
-                    + normal_view[2] * light[2];
-                let shade = 0.45 + 0.55 * dot.clamp(0.0, 1.0);
-                quads.push(ViewQuad {
-                    corners: [
-                        [view[0][0], view[0][1]],
-                        [view[1][0], view[1][1]],
-                        [view[2][0], view[2][1]],
-                        [view[3][0], view[3][1]],
-                    ],
-                    depth: (a[2] + b[2] + c[2] + view[3][2]) * 0.25,
-                    uv: quad.uv,
-                    shade,
-                });
-            }
-        }
-    }
-    // Fit: the projected bounds set the scale, centred in the output.
-    let (mut x_min, mut x_max) = (f32::INFINITY, f32::NEG_INFINITY);
-    let (mut y_min, mut y_max) = (f32::INFINITY, f32::NEG_INFINITY);
-    for quad in &quads {
-        for corner in &quad.corners {
-            x_min = x_min.min(corner[0]);
-            x_max = x_max.max(corner[0]);
-            y_min = y_min.min(corner[1]);
-            y_max = y_max.max(corner[1]);
-        }
-    }
-    if !x_min.is_finite() {
-        return empty(Vec::new());
-    }
-    let (x_span, y_span) = ((x_max - x_min).max(1e-4), (y_max - y_min).max(1e-4));
-    let scale = ((out_w as f32 * 0.86) / x_span).min((out_h as f32 * 0.86) / y_span);
-    let centre_x = out_w as f32 / 2.0 - (x_min + x_max) / 2.0 * scale;
-    let centre_y = out_h as f32 / 2.0 + (y_min + y_max) / 2.0 * scale;
-    let project = |corner: [f32; 2]| -> [f32; 2] {
-        [
-            centre_x + corner[0] * scale,
-            centre_y - corner[1] * scale,
-        ]
-    };
-
-    // Painter's order: farthest first.
-    quads.sort_by(|a, b| b.depth.partial_cmp(&a.depth).unwrap_or(std::cmp::Ordering::Equal));
-
-    let w_f = out_w as f32;
-    let h_f = out_h as f32;
-    let screen_quads = quads
-        .into_iter()
-        .map(|quad| {
-            let corners = [
-                project(quad.corners[0]),
-                project(quad.corners[1]),
-                project(quad.corners[2]),
-                project(quad.corners[3]),
-            ];
-            let mut bx0 = f32::INFINITY;
-            let mut bx1 = f32::NEG_INFINITY;
-            let mut by0 = f32::INFINITY;
-            let mut by1 = f32::NEG_INFINITY;
-            for corner in &corners {
-                bx0 = bx0.min(corner[0]);
-                bx1 = bx1.max(corner[0]);
-                by0 = by0.min(corner[1]);
-                by1 = by1.max(corner[1]);
-            }
-            bx0 = bx0.max(0.0).floor();
-            bx1 = bx1.min(w_f - 1.0).ceil();
-            by0 = by0.max(0.0).floor();
-            by1 = by1.min(h_f - 1.0).ceil();
-            let area = if bx1 >= bx0 && by1 >= by0 {
-                ((bx1 - bx0 + 1.0) * (by1 - by0 + 1.0)) as u32
-            } else {
-                0
-            };
-            ScreenQuad {
-                corners,
-                uv: quad.uv,
-                shade: quad.shade,
-                cost: area.max(8),
-            }
-        })
-        .collect();
-    empty(screen_quads)
 }
 
 fn normalize(vector: [f32; 3]) -> [f32; 3] {
@@ -504,3 +666,297 @@ impl<'a> Frame<'a> {
     }
 }
 
+#[cfg(test)]
+mod preparation_tests {
+    use super::*;
+    fn reference_prepare(
+        model: &Model,
+        layers: &[render::ActiveLayer],
+        pose: &PoseInput,
+        physics: &mut PhysicsBank,
+        out_w: u32,
+        out_h: u32,
+        hidden: Option<&[usize]>,
+    ) -> Vec<ScreenQuad> {
+        if out_w == 0 || out_h == 0 {
+            return Vec::new();
+        }
+        // The same bone matrices as world rendering, so the preview animates.
+        let (world, visible, _) = render::bone_matrices(model, layers, pose, physics);
+        let blocked = hidden.map(|roots| render::subtree_mask(model, roots));
+
+        struct ViewQuad {
+            corners: [[f32; 2]; 4],
+            depth: f32,
+            uv: [f32; 4],
+            shade: f32,
+        }
+        let yaw = -25.0f32.to_radians();
+        let camera = {
+            // A quarter turn around the model, then a slight look-down.
+            let m = Affine::rotate_y(yaw);
+            m.mul(&Affine::rotate_x(-5.0f32.to_radians()))
+        };
+        let light = normalize(LIGHT);
+        let mut quads: Vec<ViewQuad> = Vec::with_capacity(4096);
+        for (index, bone) in model.bones.iter().enumerate() {
+            if bone.never_render
+                || !visible.get(index).copied().unwrap_or(true)
+                || blocked
+                    .as_ref()
+                    .is_some_and(|mask| mask.get(index).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            for cube in &bone.cubes {
+                let cube_matrix = cube.matrix();
+                let matrix = world[index].mul(&cube_matrix);
+                for quad in &cube.quads {
+                    let mut view = [[0.0f32; 3]; 4];
+                    for (corner, source) in view.iter_mut().zip(quad.corners) {
+                        let point = matrix.point(source);
+                        *corner = camera.point(point);
+                    }
+                    let a = view[0];
+                    let b = view[1];
+                    let c = view[2];
+                    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let e = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let n = [
+                        d[1] * e[2] - d[2] * e[1],
+                        d[2] * e[0] - d[0] * e[2],
+                        d[0] * e[1] - d[1] * e[0],
+                    ];
+                    let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    let normal_view = if length > 1e-9 {
+                        [n[0] / length, n[1] / length, n[2] / length]
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    };
+                    let dot = normal_view[0] * light[0]
+                        + normal_view[1] * light[1]
+                        + normal_view[2] * light[2];
+                    let shade = 0.45 + 0.55 * dot.clamp(0.0, 1.0);
+                    quads.push(ViewQuad {
+                        corners: [
+                            [view[0][0], view[0][1]],
+                            [view[1][0], view[1][1]],
+                            [view[2][0], view[2][1]],
+                            [view[3][0], view[3][1]],
+                        ],
+                        depth: (a[2] + b[2] + c[2] + view[3][2]) * 0.25,
+                        uv: quad.uv,
+                        shade,
+                    });
+                }
+            }
+        }
+        // Fit: the projected bounds set the scale, centred in the output.
+        let (mut x_min, mut x_max) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut y_min, mut y_max) = (f32::INFINITY, f32::NEG_INFINITY);
+        for quad in &quads {
+            for corner in &quad.corners {
+                x_min = x_min.min(corner[0]);
+                x_max = x_max.max(corner[0]);
+                y_min = y_min.min(corner[1]);
+                y_max = y_max.max(corner[1]);
+            }
+        }
+        if !x_min.is_finite() {
+            return Vec::new();
+        }
+        let (x_span, y_span) = ((x_max - x_min).max(1e-4), (y_max - y_min).max(1e-4));
+        let scale = ((out_w as f32 * 0.86) / x_span).min((out_h as f32 * 0.86) / y_span);
+        let centre_x = out_w as f32 / 2.0 - (x_min + x_max) / 2.0 * scale;
+        let centre_y = out_h as f32 / 2.0 + (y_min + y_max) / 2.0 * scale;
+        let project = |corner: [f32; 2]| -> [f32; 2] {
+            [centre_x + corner[0] * scale, centre_y - corner[1] * scale]
+        };
+
+        // Painter's order: farthest first.
+        quads.sort_by(|a, b| {
+            b.depth
+                .partial_cmp(&a.depth)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let w_f = out_w as f32;
+        let h_f = out_h as f32;
+        let screen_quads = quads
+            .into_iter()
+            .map(|quad| {
+                let corners = [
+                    project(quad.corners[0]),
+                    project(quad.corners[1]),
+                    project(quad.corners[2]),
+                    project(quad.corners[3]),
+                ];
+                let mut bx0 = f32::INFINITY;
+                let mut bx1 = f32::NEG_INFINITY;
+                let mut by0 = f32::INFINITY;
+                let mut by1 = f32::NEG_INFINITY;
+                for corner in &corners {
+                    bx0 = bx0.min(corner[0]);
+                    bx1 = bx1.max(corner[0]);
+                    by0 = by0.min(corner[1]);
+                    by1 = by1.max(corner[1]);
+                }
+                bx0 = bx0.max(0.0).floor();
+                bx1 = bx1.min(w_f - 1.0).ceil();
+                by0 = by0.max(0.0).floor();
+                by1 = by1.min(h_f - 1.0).ceil();
+                let area = if bx1 >= bx0 && by1 >= by0 {
+                    ((bx1 - bx0 + 1.0) * (by1 - by0 + 1.0)) as u32
+                } else {
+                    0
+                };
+                ScreenQuad {
+                    corners,
+                    uv: quad.uv,
+                    shade: quad.shade,
+                    cost: area.max(8),
+                }
+            })
+            .collect();
+        screen_quads
+    }
+
+    fn reference_pixels(
+        model: &Model,
+        pose: &PoseInput,
+        rgba: Option<(&[u8], u32, u32)>,
+        w: u32,
+        h: u32,
+        hidden: Option<&[usize]>,
+    ) -> (Vec<u8>, u128, u128) {
+        let total = std::time::Instant::now();
+        let quads = reference_prepare(model, &[], pose, &mut PhysicsBank::default(), w, h, hidden);
+        let mut pixels = vec![0; w as usize * h as usize * 4];
+        let mut frame = Frame {
+            width: w,
+            height: h,
+            pixels: &mut pixels,
+            texture: rgba,
+        };
+        let mut start = total;
+        let mut spent = 0u32;
+        let mut peak = 0;
+        for q in &quads {
+            if spent > 0 && spent.saturating_add(q.cost) > 100_000 {
+                peak = peak.max(start.elapsed().as_micros());
+                start = std::time::Instant::now();
+                spent = 0;
+            }
+            let uv = [
+                (q.uv[2], q.uv[1]),
+                (q.uv[0], q.uv[1]),
+                (q.uv[0], q.uv[3]),
+                (q.uv[2], q.uv[3]),
+            ];
+            frame.quad(&q.corners, &uv, q.shade);
+            spent = spent.saturating_add(q.cost.max(1));
+        }
+        peak = peak.max(start.elapsed().as_micros());
+        (pixels, peak, total.elapsed().as_micros())
+    }
+
+    fn check_model(
+        model: &Model,
+        w: u32,
+        h: u32,
+        hidden: Option<&[usize]>,
+    ) -> (usize, u128, u128, u128, u128) {
+        let texture: Vec<u8> = (0..32 * 32)
+            .flat_map(|i| {
+                [
+                    (i * 47) as u8,
+                    (i * 17) as u8,
+                    (i * 97) as u8,
+                    [0, 127, 255][i % 3],
+                ]
+            })
+            .collect();
+        let rgba = Some((texture.as_slice(), 32, 32));
+        let pose = PoseInput {
+            age: 12.,
+            ..Default::default()
+        };
+        let (expected, old, old_total) = reference_pixels(model, &pose, rgba, w, h, hidden);
+        let start = std::time::Instant::now();
+        let mut job = prepare(model, &[], &pose, &mut PhysicsBank::default(), w, h, hidden);
+        let total = start;
+        let mut worst = 0;
+        let mut steps = 0;
+        loop {
+            let start = if steps == 0 {
+                total
+            } else {
+                std::time::Instant::now()
+            };
+            let done = job.step(model, rgba, 100_000);
+            worst = worst.max(start.elapsed().as_micros());
+            steps += 1;
+            assert!(steps < 10_000);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(job.into_pixels(), expected, "exact pixels");
+        (steps, old, worst, old_total, total.elapsed().as_micros())
+    }
+
+    #[test]
+    fn incremental_preview_keeps_depth_ties_and_translucency() {
+        let mut model=crate::geo::parse(r#"{"minecraft:geometry":[{"description":{"identifier":"geometry.test","texture_width":32,"texture_height":32},"bones":[{"name":"root","pivot":[0,0,0],"cubes":[{"origin":[-4,0,-4],"size":[8,8,8],"uv":[0,0]}]}]}]}"#).unwrap();
+        let cube = model.bones[0].cubes[0].clone();
+        model.bones[0].cubes.extend(std::iter::repeat_n(cube, 449));
+        let (steps, _, _, _, _) = check_model(&model, 96, 112, None);
+        assert!(steps > 3);
+        check_model(&model, 64, 64, Some(&[0]));
+        check_model(&model, 0, 64, None);
+    }
+
+    #[test]
+    #[ignore = "optional local authorized fixtures"]
+    fn preview_fixture_pixel_equivalence() {
+        fn scan(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    scan(&path, out)
+                } else if path.file_name().is_some_and(|x| x == "main.json") {
+                    out.push(path)
+                }
+            }
+        }
+        let root = std::env::var_os("YSM_SAMPLE_MODEL_ROOT").expect("set fixture directory");
+        let mut files = Vec::new();
+        scan(std::path::Path::new(&root), &mut files);
+        assert!(!files.is_empty());
+        let mut old_max = 0;
+        let mut new_max = 0;
+        for path in &files {
+            let text = std::fs::read_to_string(path).unwrap();
+            let model = crate::geo::parse(text.trim_start_matches('\u{feff}')).unwrap();
+            let (steps, old, worst, ot, nt) = check_model(&model, 176, 256, None);
+            let (_ps, po, pn, pt0, pt1) = check_model(&model, 384, 480, None);
+            println!("full preview peak {po}/{pn}us total {pt0}/{pt1}us");
+            old_max = old_max.max(old);
+            new_max = new_max.max(worst);
+            println!(
+                "{}: {steps} steps, original peak {old}us, new peak {worst}us, totals {ot}/{nt}us",
+                path.parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+            );
+        }
+        println!(
+            "{} actual rigs exact RGBA; original worst step {old_max}us, new worst step {new_max}us",
+            files.len()
+        );
+    }
+}

@@ -605,7 +605,7 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
                         .rgba
                         .as_ref()
                         .map(|rgba| (rgba.as_slice(), texture.width, texture.height));
-                    if job_state.job.step(rgba, PREVIEW_PIXEL_BUDGET) {
+                    if job_state.job.step(&entry.geo, rgba, PREVIEW_PIXEL_BUDGET) {
                         completed = Some(PreviewCache {
                             model: job_state.model,
                             texture: job_state.texture,
@@ -671,7 +671,7 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
         );
         let width = job.width();
         let height = job.height();
-        if job.step(rgba, PREVIEW_PIXEL_BUDGET) {
+        if job.step(&entry.geo, rgba, PREVIEW_PIXEL_BUDGET) {
             completed = Some(PreviewCache {
                 model: model_id,
                 texture: texture_index,
@@ -907,7 +907,7 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
                         .rgba
                         .as_ref()
                         .map(|rgba| (rgba.as_slice(), texture.width, texture.height));
-                    if job_state.job.step(rgba, CARD_PIXEL_BUDGET) {
+                    if job_state.job.step(&entry.geo, rgba, CARD_PIXEL_BUDGET) {
                         completed = Some((
                             job_state.slot,
                             job_state.model,
