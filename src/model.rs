@@ -562,7 +562,9 @@ fn merge_anim_file(target: &mut AnimFile, source: AnimFile) {
 /// Decrypts a `.ysm` file and builds a model entry from its `main.json`, `main.animation.json`
 /// and `*.png` textures. `arm.json`/`arm.animation.json` are kept as files but not rendered yet.
 pub fn load_ysm(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
-    load_ysm_inner(id, data).map_err(|error| corruption_hint(data, error))
+    let result=load_ysm_inner(id, data).map_err(|error| corruption_hint(data, error));
+    if result.is_ok(){crate::default_animation::warm();}
+    result
 }
 
 /// Counts UTF-8 U+FFFD replacement-character sequences (`EF BF BD`). Files
@@ -715,6 +717,7 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
 /// textures) as found in V1/V2 containers, `.zip`/`.7z` archives and raw
 /// model folders.
 pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry, String> {
+    crate::default_animation::warm();
     let mut main_json: Option<Vec<u8>> = None;
     let mut anim_json: Option<Vec<u8>> = None;
     let mut arm_anim_json: Vec<Vec<u8>> = Vec::new();

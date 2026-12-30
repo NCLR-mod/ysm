@@ -7,6 +7,8 @@
 //! "Import .ysm" button that asks the launcher for its native file picker
 //! (`ClientHost::pick_data_files`).
 mod anim;
+mod default_animation;
+mod default_animation_data;
 mod avif;
 mod controller;
 mod events;
@@ -1483,7 +1485,8 @@ fn debug_lines(state: &State, _host: &dyn ClientHost) -> Vec<String> {
     ));
     if let Some(entry)=state.selected.as_deref().and_then(|id|state.models.iter().find(|m|m.id==id)){
         lines.push(format!("动画资源：{} 个动作 / {} 个控制器",entry.anims.animations.len(),entry.controllers.controllers.len()));
-        if entry.anims.animations.is_empty(){lines.push("模型未提供可读取的动画数据".to_owned());}
+        lines.push(format!("原版默认动画：{} 个（仅缺失动作回退）",crate::default_animation::bank().animations.len()));
+        if entry.anims.animations.is_empty(){lines.push("模型没有自带动画，使用原版默认动画补齐".to_owned());}
     }
     if !state.pending.is_empty(){lines.push(format!("待加载模型：{}",state.pending.len()));}
     lines.push(format!(

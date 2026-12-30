@@ -189,6 +189,12 @@ fn parse_value(element: &Value) -> ValueSource {
 }
 
 fn vector(value: &Value) -> Option<[ValueSource; 3]> {
+    // Bedrock accepts a scalar constant/expression as a uniform vector.
+    // Without this path a scalar scale=0 silently lost the hide animation.
+    if value.is_number() || value.is_string() {
+        let v=parse_value(value);
+        return Some([v.clone(),v.clone(),v]);
+    }
     let array = if let Some(items) = value.as_array() {
         items
     } else if let Some(items) = value.get("vector").and_then(Value::as_array) {
@@ -407,4 +413,14 @@ pub fn parse(json: &str) -> Result<AnimFile, String> {
         );
     }
     Ok(file)
+}
+
+#[test]fn scalar_bedrock_channel_is_uniform_including_zero_scale(){
+ let f=parse(r#"{"animations":{"hide":{"bones":{"Hat":{"scale":0}}},"turn":{"bones":{"Hat":{"rotation":"2+3"}}}}}"#).unwrap();
+ let mut vars=Vars::new(&[]);
+ assert_eq!(f.get("hide").unwrap().bones[0].scale.sample(0.,false,&mut vars),[0.;3]);
+ let value=f.get("turn").unwrap().bones[0].rotation.sample(0.,true,&mut vars);
+ assert!((value[0]+5f32.to_radians()).abs()<1e-6);
+ assert!((value[1]+5f32.to_radians()).abs()<1e-6);
+ assert!((value[2]-5f32.to_radians()).abs()<1e-6);
 }
