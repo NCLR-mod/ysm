@@ -214,7 +214,7 @@ fn build_channel(raw: Vec<RawFrame>) -> Channel {
         previous = Some(end);
     }
     let total: f64 = out.iter().map(|frame| frame.length).sum();
-    Channel { frames: out, total }
+    Channel::new(out, total)
 }
 
 /// Reads the timeline section (`parseTimeLine`): Molang statements with their

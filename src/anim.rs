@@ -45,11 +45,64 @@ pub struct Frame {
 
 #[derive(Clone, Debug, Default)]
 pub struct Channel {
-    pub frames: Vec<Frame>,
+    frames: Vec<Frame>,
     pub total: f64,
+    // Only long channels need an index. End times are accumulated in the
+    // same order as the former linear sampler, preserving f64 rounding.
+    ends: Box<[f64]>,
 }
 
 impl Channel {
+    pub(crate) fn new(frames: Vec<Frame>, total: f64) -> Self {
+        let mut ends = Vec::new();
+        if frames.len() >= 16 {
+            ends.reserve_exact(frames.len());
+            let mut cursor = 0.0;
+            for frame in &frames {
+                if !frame.length.is_finite() || frame.length < 0.0 {
+                    ends.clear();
+                    break;
+                }
+                cursor += frame.length;
+                if !cursor.is_finite() {
+                    ends.clear();
+                    break;
+                }
+                ends.push(cursor);
+            }
+        }
+        Self { frames, total, ends: ends.into_boxed_slice() }
+    }
+
+    fn locate_linear(&self, tick: f64) -> (usize, f64) {
+        let mut cursor = 0.0;
+        for (index, frame) in self.frames.iter().enumerate() {
+            let next = cursor + frame.length;
+            if next > tick {
+                return (index, tick - cursor);
+            }
+            cursor = next;
+        }
+        let last = self.frames.len() - 1;
+        (last, self.frames[last].length)
+    }
+
+    fn locate(&self, tick: f64) -> (usize, f64) {
+        if self.ends.is_empty() {
+            return self.locate_linear(tick);
+        }
+        // Strictly greater, not >=: duplicate/zero length keyframes at the
+        // exact boundary have always been skipped by the linear sampler.
+        let index = self.ends.partition_point(|end| !(*end > tick));
+        if index >= self.frames.len() {
+            let last = self.frames.len() - 1;
+            (last, self.frames[last].length)
+        } else {
+            let start = if index == 0 { 0.0 } else { self.ends[index - 1] };
+            (index, tick - start)
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.frames.is_empty()
     }
@@ -60,19 +113,7 @@ impl Channel {
         if self.frames.is_empty() {
             return [0.0; 3];
         }
-        let mut cursor = 0.0;
-        let mut chosen = self.frames.len() - 1;
-        let mut local = 0.0;
-        for (index, frame) in self.frames.iter().enumerate() {
-            let next = cursor + frame.length;
-            if next > tick {
-                chosen = index;
-                local = tick - cursor;
-                break;
-            }
-            cursor = next;
-            local = frame.length;
-        }
+        let (chosen, local) = self.locate(tick);
         let frame = &self.frames[chosen];
         let progress = if local >= frame.length || frame.length <= 0.0 {
             1.0
@@ -285,7 +326,7 @@ fn parse_channel(holder: &Value, key: &str) -> Channel {
         previous = Some(current);
     }
     let total: f64 = frames.iter().map(|frame| frame.length).sum();
-    Channel { frames, total }
+    Channel::new(frames, total)
 }
 
 fn parse_bones(holder: &Value) -> Vec<BoneAnim> {
@@ -423,4 +464,49 @@ pub fn parse(json: &str) -> Result<AnimFile, String> {
  assert!((value[0]+5f32.to_radians()).abs()<1e-6);
  assert!((value[1]+5f32.to_radians()).abs()<1e-6);
  assert!((value[2]-5f32.to_radians()).abs()<1e-6);
+}
+
+
+#[test]
+fn long_keyframe_index_preserves_every_boundary_and_sample() {
+    let frames: Vec<_> = (0..513).map(|i| Frame {
+        length: if i % 7 == 0 { 0.0 } else { (i % 13 + 1) as f64 * 0.17 },
+        easing: if i % 3 == 0 { Easing::Step } else { Easing::Linear },
+        easing_args: vec![3.0],
+        start: std::array::from_fn(|axis| ValueSource::Const((i + axis) as f64)),
+        end: std::array::from_fn(|axis| ValueSource::Const((i + axis + 1) as f64)),
+    }).collect();
+    let total = frames.iter().map(|f| f.length).sum();
+    let indexed = Channel::new(frames.clone(), total);
+    assert_eq!(indexed.ends.len(), frames.len());
+    let linear = Channel { frames, total, ends: Box::new([]) };
+    let mut ticks = vec![-1.0, 0.0, indexed.total + 1.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+    for &end in indexed.ends.iter() {
+        ticks.extend([end-1e-9, end, end+1e-9]);
+    }
+    let mut a = Vars::new(&[]);
+    let mut b = Vars::new(&[]);
+    for tick in ticks {
+        let (ia, la) = indexed.locate(tick);
+        let (ib, lb) = linear.locate(tick);
+        assert_eq!((ia, la.to_bits()), (ib, lb.to_bits()), "{tick}");
+        for rotation in [false, true] {
+            assert_eq!(
+                indexed.sample(tick, rotation, &mut a).map(f32::to_bits),
+                linear.sample(tick, rotation, &mut b).map(f32::to_bits),
+                "{tick}",
+            );
+        }
+    }
+}
+
+#[test]
+fn long_keyframe_index_falls_back_for_invalid_lengths() {
+    let make = |i| Frame { length: if i==3 { f64::INFINITY } else { 1.0 },
+        easing: Easing::Linear, easing_args: vec![],
+        start: std::array::from_fn(|_| ValueSource::Const(0.0)),
+        end: std::array::from_fn(|_| ValueSource::Const(1.0)) };
+    let channel = Channel::new((0..20).map(make).collect(), f64::INFINITY);
+    assert!(channel.ends.is_empty());
+    assert_eq!(channel.locate(5.0), channel.locate_linear(5.0));
 }

@@ -716,14 +716,14 @@ fn channel_from(frames: &[RawKeyFrame]) -> Channel {
             end: end.map(|value| value.unwrap_or(ValueSource::Const(0.0))),
         });
     }
-    Channel {
-        frames: out,
-        total: frames
+    Channel::new(
+        out,
+        frames
             .windows(2)
             .map(|pair| (pair[1].start_tick - pair[0].start_tick).max(0.0))
             .sum::<f32>()
             .into(),
-    }
+    )
 }
 
 // ---------------------------------------------------------------------------

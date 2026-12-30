@@ -1043,6 +1043,31 @@ pub(crate) fn hidden_part_roots(state: &State, entry: &model::ModelEntry) -> Vec
     roots
 }
 
+/// Selected models are needed to restore the current player's appearance.
+    /// Other sources need parsing only when the full catalog is visible. Do
+    /// not decrypt unselected archives during normal gameplay (even standing
+    /// still) or while using the quick action roulette.
+fn pop_import(pending: &mut std::collections::VecDeque<String>, selected: Option<&str>, full_catalog: bool, tick: u64) -> Option<String> {
+    if tick % 5 != 0 { return None; }
+    if let Some(index) = pending.iter().position(|name| Some(sources::model_id_of(name).as_str()) == selected) {
+        return pending.remove(index);
+    }
+    if full_catalog { pending.pop_front() } else { None }
+}
+
+#[test]
+fn import_queue_never_decodes_unselected_models_during_gameplay() {
+    let mut q = std::collections::VecDeque::from(["local/a.ysm".to_owned(), "local/b.ysm".to_owned(), "local/c.ysm".to_owned()]);
+    assert_eq!(pop_import(&mut q, Some("local/b"), false, 4), None);
+    assert_eq!(pop_import(&mut q, Some("local/b"), false, 5).as_deref(), Some("local/b.ysm"));
+    assert_eq!(pop_import(&mut q, Some("local/b"), false, 20), None);
+    assert_eq!(pop_import(&mut q, None, false, 40), None);
+    assert_eq!(q.len(), 2);
+    assert_eq!(pop_import(&mut q, None, true, 45).as_deref(), Some("local/a.ysm"));
+    assert_eq!(pop_import(&mut q, Some("local/c"), true, 50).as_deref(), Some("local/c.ysm"));
+    assert!(q.is_empty());
+}
+
 /// Queues `.ysm` files not seen yet (or changed since) for parsing.
 fn queue_files(state: &mut State, files: Vec<(String, u64)>) {
     for (name, modified) in files {
@@ -3321,21 +3346,20 @@ impl Hooks for Ysm {
                 let files = sources::scan(&*host);
                 queue_files(state, files);
             }
-            // One pending `.ysm` a tick keeps each call inside the wasm budget.
-            if work_tick%5!=0{return None}
-            let selecting=host.mod_screen()==Some(MOD);
-            let selected=state.selected.as_deref();
-            if let Some(index)=state.pending.iter().position(|name|Some(sources::model_id_of(name).as_str())==selected){return state.pending.remove(index);}
-            // Bulk cataloguing happens in the picker or while the player is
-            // standing still; never load unrelated models during movement.
-            if selecting||(!state.preview_pose.as_ref().is_some_and(|p|p.walk_speed>0.05)&&work_tick%20==0){state.pending.pop_front()}else{None}
+            let full_catalog = host.mod_screen() == Some(MOD) && !state.quick_menu;
+            pop_import(&mut state.pending, state.selected.as_deref(), full_catalog, work_tick.into())
         });
         let did_import=job.is_some();
         if let Some(name) = job {
             let id = sources::model_id_of(&name);
             signature::clear_last();
-            let outcome = sources::read(&*host, &name)
-                .and_then(|bytes| sources::load(&*host, &name, &bytes));
+            let started = host.millis();
+            let read = sources::read(&*host, &name);
+            let after_read = host.millis();
+            let outcome = read.and_then(|bytes| sources::load(&*host, &name, &bytes));
+            let after_parse = host.millis();
+            log::info!("ysm import {id}: read={}ms decode_parse={}ms success={}",
+                after_read.saturating_sub(started), after_parse.saturating_sub(after_read), outcome.is_ok());
             if outcome.is_ok() {
                 retained::invalidate(host,&id);
                 let stale=with_state(|s|{
