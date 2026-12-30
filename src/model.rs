@@ -79,10 +79,10 @@ fn base_name(path: &str) -> String {
 /// `default_texture` (`res0`) and a stored file (`res0.png`) compare equal.
 fn texture_stem(name: &str) -> &str {
     let base = name.rsplit('/').next().unwrap_or(name);
-    for suffix in [".png", ".webp", ".jpg", ".jpeg"] {
-        if base.len() >= suffix.len() && base[base.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
-            return &base[..base.len() - suffix.len()];
-        }
+    if let Some((stem, extension)) = base.rsplit_once('.')
+        && ["png", "webp", "jpg", "jpeg"].iter().any(|ext| extension.eq_ignore_ascii_case(ext))
+    {
+        return stem;
     }
     base
 }
