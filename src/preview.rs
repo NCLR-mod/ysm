@@ -36,13 +36,12 @@ pub fn render(
         normal_view: [f32; 3],
     }
     let yaw = -25.0f32.to_radians();
-    let pitch = 5.0f32.to_radians().sin();
     let camera = {
         // A quarter turn around the model, then a slight look-down.
         let m = Affine::rotate_y(yaw);
         m.mul(&Affine::rotate_x(-5.0f32.to_radians()))
     };
-    let mut quads: Vec<ViewQuad> = Vec::new();
+    let mut quads: Vec<ViewQuad> = Vec::with_capacity(4096);
     for (index, bone) in model.bones.iter().enumerate() {
         if bone.never_render || !visible.get(index).copied().unwrap_or(true) {
             continue;
@@ -56,41 +55,40 @@ pub fn render(
                 .mul(&Affine::translate(-pivot[0], -pivot[1], -pivot[2]));
             let matrix = world[index].mul(&cube_matrix);
             for quad in &cube.quads {
-                let mut view_corners = [[0.0f32; 3]; 4];
-                for (corner, source) in view_corners.iter_mut().zip(quad.corners) {
-                    *corner = matrix.point(source);
+                // Keep everything on the stack: this loop runs tens of
+                // thousands of times per preview frame.
+                let mut view = [[0.0f32; 3]; 4];
+                for (corner, source) in view.iter_mut().zip(quad.corners) {
+                    let point = matrix.point(source);
+                    *corner = camera.point(point);
                 }
-                // The camera looks down -z at the model's front; the model's
-                // face runs along +z, so look from -z with the quarter yaw.
-                let view: Vec<[f32; 3]> = view_corners
-                    .iter()
-                    .map(|corner| camera.point(*corner))
-                    .collect();
-                let normal_view = {
-                    let a = view[0];
-                    let b = view[1];
-                    let c = view[2];
-                    let (d, e) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
-                    let n = [d[1] * e[2] - d[2] * e[1], d[2] * e[0] - d[0] * e[2], d[0] * e[1] - d[1] * e[0]];
-                    let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-                    if length > 1e-9 {
-                        [n[0] / length, n[1] / length, n[2] / length]
-                    } else {
-                        [0.0, 0.0, 1.0]
-                    }
+                let a = view[0];
+                let b = view[1];
+                let c = view[2];
+                let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let e = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let n = [
+                    d[1] * e[2] - d[2] * e[1],
+                    d[2] * e[0] - d[0] * e[2],
+                    d[0] * e[1] - d[1] * e[0],
+                ];
+                let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                let normal_view = if length > 1e-9 {
+                    [n[0] / length, n[1] / length, n[2] / length]
+                } else {
+                    [0.0, 0.0, 1.0]
                 };
                 quads.push(ViewQuad {
-                    corners: view
-                        .iter()
-                        .map(|corner| [corner[0], corner[1]])
-                        .collect::<Vec<_>>()
-                        .try_into()
-                        .unwrap(),
-                    depth: view.iter().map(|corner| corner[2]).sum::<f32>() / 4.0,
+                    corners: [
+                        [view[0][0], view[0][1]],
+                        [view[1][0], view[1][1]],
+                        [view[2][0], view[2][1]],
+                        [view[3][0], view[3][1]],
+                    ],
+                    depth: (a[2] + b[2] + c[2] + view[3][2]) * 0.25,
                     uv: quad.uv,
                     normal_view,
                 });
-                let _ = pitch;
             }
         }
     }
@@ -213,14 +211,24 @@ impl<'a> Frame<'a> {
                 return;
             }
         };
+        let inv_area = 1.0 / area;
+        let edge_terms = |from: (f32, f32), to: (f32, f32)| {
+            let ax = -(to.1 - from.1) * inv_area;
+            let ay = (to.0 - from.0) * inv_area;
+            let c = ((to.1 - from.1) * from.0 - (to.0 - from.0) * from.1) * inv_area;
+            (ax, ay, c)
+        };
+        let (e0x, e0y, e0c) = edge_terms(b, c);
+        let (e1x, e1y, e1c) = edge_terms(c, a);
+        let (e2x, e2y, e2c) = edge_terms(a, b);
+        let shade_u8 = (255.0 * shade).min(255.0) as u32;
         for y in y_min..=y_max {
+            let py = y as f32 + 0.5;
             for x in x_min..=x_max {
-                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                let (w0, w1, w2) = (
-                    edge(px, py, b, c) / area,
-                    edge(px, py, c, a) / area,
-                    edge(px, py, a, b) / area,
-                );
+                let px = x as f32 + 0.5;
+                let w0 = e0x * px + e0y * py + e0c;
+                let w1 = e1x * px + e1y * py + e1c;
+                let w2 = e2x * px + e2y * py + e2c;
                 if w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9 {
                     continue;
                 }
@@ -234,7 +242,6 @@ impl<'a> Frame<'a> {
                 if source + 4 > tex.len() {
                     continue;
                 }
-                let shade_u8 = (255.0 * shade).min(255.0) as u32;
                 let write = ((y as u32 * self.width + x as u32) * 4) as usize;
                 let pixel = &mut self.pixels[write..write + 4];
                 pixel[0] = ((tex[source] as u32 * shade_u8) / 255) as u8;

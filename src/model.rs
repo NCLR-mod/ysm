@@ -198,6 +198,49 @@ pub fn flip_horizontal(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Box-filter `rgba` (`width` × `height`) down to `new_w` × `new_h`.
+pub fn downscale_rgba(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    new_w: u32,
+    new_h: u32,
+) -> Vec<u8> {
+    let (sw, sh) = (width as usize, height as usize);
+    let (dw, dh) = (new_w as usize, new_h as usize);
+    let mut out = vec![0u8; dw * dh * 4];
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || rgba.len() < sw * sh * 4 {
+        return out;
+    }
+    for y in 0..dh {
+        let y0 = y * sh / dh;
+        let y1 = (((y + 1) * sh / dh).max(y0 + 1)).min(sh);
+        for x in 0..dw {
+            let x0 = x * sw / dw;
+            let x1 = (((x + 1) * sw / dw).max(x0 + 1)).min(sw);
+            let mut sum = [0u32; 4];
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let src = (sy * sw + sx) * 4;
+                    sum[0] += rgba[src] as u32;
+                    sum[1] += rgba[src + 1] as u32;
+                    sum[2] += rgba[src + 2] as u32;
+                    sum[3] += rgba[src + 3] as u32;
+                    count += 1;
+                }
+            }
+            let dst = (y * dw + x) * 4;
+            let count = count.max(1);
+            out[dst] = (sum[0] / count) as u8;
+            out[dst + 1] = (sum[1] / count) as u8;
+            out[dst + 2] = (sum[2] / count) as u8;
+            out[dst + 3] = (sum[3] / count) as u8;
+        }
+    }
+    out
+}
+
 /// Makes `text` usable in an `Identifier` path (`[a-z0-9_.-/]`).
 pub fn sanitize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

@@ -98,6 +98,8 @@ struct State {
     preview_pose: Option<render::PoseInput>,
     /// The preview image the GUI atlas holds: (model id, texture index, width, height).
     preview_uploaded: Option<(String, usize, u32, u32)>,
+    /// Last millis the animated selected-model preview was rasterised.
+    preview_last: u64,
     /// Static model-grid thumbnails for the visible cards (one slot per card).
     card_previews: Vec<Option<CardPreview>>,
     /// Recent pose samples, one every 250 ms of rendered frames: (anim, on_ground, walk_speed).
@@ -184,6 +186,7 @@ impl Default for State {
             pose_debug: None,
             preview_pose: None,
             preview_uploaded: None,
+            preview_last: 0,
             card_previews: (0..CARDS_VISIBLE).map(|_| None).collect(),
             pose_history: Vec::new(),
             last_pose_log: 0,
@@ -332,8 +335,9 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
     // released. Called once per client tick while the menu is open, so the
     // picker's preview animates like the world model.
     let pose = with_state(|state| render_ext::player_pose(&*host, state));
-    let now = host.millis() as f64;
-    let (pixels, width, height) = with_state(|state| {
+    let millis = host.millis();
+    let now = millis as f64;
+    let rendered = with_state(|state| -> Option<(Vec<u8>, u32, u32)> {
         let index = state
             .models
             .iter()
@@ -341,6 +345,16 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
             .unwrap();
         let textures = &state.models[index].textures;
         let texture_index = state.texture_index.min(textures.len() - 1);
+        let same = state.preview_uploaded.as_ref().is_some_and(|(id, texture, ..)| {
+            id == &model_id && *texture == texture_index
+        });
+        // Very large models (400+ bones, 15k+ quads) are expensive to
+        // software-rasterise; animate them at a lower preview cadence rather
+        // than stalling the client tick every 50 ms.
+        let interval = if state.models[index].geo.bones.len() >= 300 { 140 } else { 80 };
+        if same && millis.saturating_sub(state.preview_last) < interval {
+            return None;
+        }
         let texture = &textures[texture_index];
         let rgba = texture
             .rgba
@@ -359,7 +373,7 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
             state.anim_override.as_deref(),
         );
         let mut physics = crate::physics::PhysicsBank::default();
-        (
+        Some((
             preview::render(
                 &entry.geo,
                 &animation,
@@ -371,8 +385,9 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
             ),
             PREVIEW_W,
             PREVIEW_H,
-        )
+        ))
     });
+    let Some((pixels, width, height)) = rendered else { return; };
     let identifier = match Identifier::parse(PREVIEW_ID) {
         Ok(identifier) => identifier,
         Err(_) => return,
@@ -396,6 +411,7 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
         Ok(()) => {
             with_state(|state| {
                 state.preview_uploaded = Some((model_id, texture_index, width, height));
+                state.preview_last = millis;
             });
         }
         Err(error) => log::warn!("ysm: preview upload failed: {error}"),
@@ -478,7 +494,7 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
             let _ = host.free_dynamic_texture(&id);
         }
     }
-    for (slot, model_id, texture_index) in pending.into_iter().take(2) {
+    for (slot, model_id, texture_index) in pending.into_iter().take(1) {
         let rendered = with_state(|state| -> Option<Vec<u8>> {
             let index = state.models.iter().position(|model| model.id == model_id)?;
             {
@@ -621,8 +637,77 @@ fn create_texture(
     host.create_dynamic_texture(&identifier, width, height, rgba)
 }
 
+/// Creates the selected model's texture and its optional mirrored copy. A
+/// 2048×2048 skin is exactly the 16 MiB dynamic-texture budget of one mod, so
+/// creating it while menu preview textures exist fails with `OverBudget` (and
+/// `NoSlot` if the atlas half is fragmented). Retry at half resolution when
+/// that happens; the model stays visible instead of reporting a failure.
+fn upload_selected_texture(
+    host: &mut dyn ClientHost,
+    sprite: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    uses_mirror: bool,
+) -> Result<(u32, u32, Option<String>), DynamicTextureError> {
+    let mut w = width;
+    let mut h = height;
+    let mut scaled: Option<Vec<u8>> = None;
+    let budget_bytes = 16u64 << 20;
+    if uses_mirror {
+        while (w as u64) * (h as u64) * 8 > budget_bytes && (w > 64 || h > 64) {
+            let nw = (w / 2).max(1);
+            let nh = (h / 2).max(1);
+            let source = scaled.as_deref().unwrap_or(rgba);
+            scaled = Some(model::downscale_rgba(w, h, source, nw, nh));
+            w = nw;
+            h = nh;
+        }
+    }
+    loop {
+        let pixels = scaled.as_deref().unwrap_or(rgba);
+        match create_texture(host, sprite, w, h, pixels) {
+            Ok(()) => {
+                let mut mirror = None;
+                if uses_mirror {
+                    let mirror_id = format!("{sprite}_m");
+                    let flipped = model::flip_horizontal(w, h, pixels);
+                    if create_texture(host, &mirror_id, w, h, &flipped).is_ok() {
+                        mirror = Some(mirror_id);
+                    }
+                }
+                return Ok((w, h, mirror));
+            }
+            Err(error) => {
+                let retryable = match &error {
+                    DynamicTextureError::TooLarge
+                    | DynamicTextureError::OverBudget
+                    | DynamicTextureError::NoSlot => true,
+                    _ => false,
+                };
+                if !retryable || (w <= 64 && h <= 64) {
+                    return Err(error);
+                }
+                let nw = (w / 2).max(1);
+                let nh = (h / 2).max(1);
+                let source = scaled.as_deref().unwrap_or(rgba);
+                scaled = Some(model::downscale_rgba(w, h, source, nw, nh));
+                w = nw;
+                h = nh;
+                log::warn!("ysm: retrying {sprite} at {w}x{h} after {error:?}");
+            }
+        }
+    }
+}
+
 /// Makes sure the dynamic textures of the selected model and its chosen texture exist.
 fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
+    // While the picker is open the mod's 16 MiB dynamic-texture budget is
+    // reserved for the preview and card thumbnails. The world model is
+    // re-activated as soon as the screen closes.
+    if host.mod_screen() == Some(MOD) {
+        return;
+    }
     if !enabled(state, host) {
         if let Some(active) = state.active.take() {
             free_textures(host, &active);
@@ -693,31 +778,42 @@ fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
                 }
             }
         }
-        texture
-            .rgba
-            .as_ref()
-            .map(|rgba| (texture.width, texture.height, rgba.clone()))
+        texture.rgba.is_some()
     };
-    let Some((width, height, rgba)) = decoded else {
+    if !decoded {
         return;
-    };
+    }
     let sprite = model::sprite_id(&model_id, &name);
-    match create_texture(host, &sprite, width, height, &rgba) {
-        Ok(()) => {
-            let mut mirror = None;
-            if uses_mirror {
-                let mirror_id = format!("{sprite}_m");
-                let flipped = model::flip_horizontal(width, height, &rgba);
-                if create_texture(host, &mirror_id, width, height, &flipped).is_ok() {
-                    mirror = Some(mirror_id);
-                }
-            }
+    let mirror_id = format!("{sprite}_m");
+    // Feed the decoded buffer to the host without cloning all 16 MiB first.
+    let upload = {
+        let entry = &state.models[index];
+        let texture = &entry.textures[texture_index];
+        let rgba = texture.rgba.as_deref().unwrap_or(&[]);
+        upload_selected_texture(
+            host,
+            &sprite,
+            texture.width,
+            texture.height,
+            rgba,
+            uses_mirror,
+        )
+    };
+    match upload {
+        Ok((_width, _height, mirror)) => {
             state.active = Some(ActiveTextures {
                 model: model_id,
                 texture: texture_index,
                 sprite,
                 mirror,
             });
+            if state
+                .import_status
+                .as_deref()
+                .is_some_and(|status| status.starts_with("贴图创建失败"))
+            {
+                state.import_status = None;
+            }
         }
         Err(error) => {
             log::warn!("ysm: cannot create texture {sprite} for {model_id}: {error:?}");
@@ -1270,6 +1366,14 @@ impl Hooks for Ysm {
             host.mod_screen_close(MOD);
         }
         if host.mod_screen() == Some(MOD) {
+            // The menu's preview/card textures share the same 16 MiB
+            // per-mod dynamic-texture budget as the world model's skin. A
+            // 2048x2048 skin alone fills all of it, so give the budget to
+            // the menu while it is open and restore the world skin on close.
+            let active = with_state(|state| state.active.take());
+            if let Some(active) = active {
+                free_textures(host, &active);
+            }
             ensure_preview_uploaded(host);
             if with_state(|state| state.tab == 0) {
                 ensure_card_previews(host);
@@ -1279,6 +1383,7 @@ impl Hooks for Ysm {
                 let _ = host.free_dynamic_texture(&Identifier::parse("ysm:preview/selected").unwrap());
             }
             release_card_previews(host);
+            with_state(|state| state.preview_last = 0);
         }
         // Two-pool cache sweep, bounded to one small batch every 10 seconds.
         if now.saturating_sub(with_state(|state| state.last_cache_sweep)) >= 10_000 {
