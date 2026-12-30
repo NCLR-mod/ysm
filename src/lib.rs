@@ -1401,12 +1401,10 @@ impl Hooks for Ysm {
         // The preview: the software-rasterized model texture when one is up
         // for the current selection, the vanilla entity as the fallback.
         let _ = draw.push_clip(at.preview_clip());
-        let preview = with_state(|state| {
-            state
-                .preview_uploaded
-                .as_ref()
-                .map(|(_id, _texture, width, height)| (*width, *height))
-        });
+        let preview = state
+            .preview_uploaded
+            .as_ref()
+            .map(|(_id, _texture, width, height)| (*width, *height));
         match preview {
             Some((width, height)) => {
                 draw.sprite(
