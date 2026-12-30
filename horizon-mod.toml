@@ -1,10 +1,10 @@
 id = "ysm"
-name = "Yes Steve Model"
+name = "玩家模型"
 version = "0.1.0"
-description = "Yes Steve Model port for Horizon: replaces player models with custom Bedrock-style models loaded from .mxc, .ysm, .zip, .7z or raw model folders in both the instance model directory and the platform global model directory. Decrypts V1-V4 containers (V1/V2 AES+zlib, V3 CityHash/XChaCha/MT19937-64/modified-zstd, V4 YSGP2 chunked zstd), evaluates Molang and Semaweave V1 animation expressions, renders the model with textures and animations, and has an in-game model picker (Y) with native import."
-authors = ["YSM port for Horizon"]
+description = "Yes Steve Model 玩家模型移植版：用自定义基岩版模型替换玩家外观，支持从实例模型目录或平台公共模型目录加载 .mxc、.ysm、.zip、.7z 压缩包及原始模型文件夹；支持 V1~V4 容器解密、Molang 与 Semaweave V1 动画表达式、贴图与动画渲染，并可按 Y 打开游戏内模型选择界面和导入模型。"
+authors = ["Horizon 玩家模型移植组"]
 license = "BSD-3-Clause"
-credits = "Port of Yes Steve Model (YesSteveModel/LgeacyYSM) by the YSM Dev Group; original mod by 哥斯拉, 端木, 甜粽子 and contributors."
+credits = "移植自 Yes Steve Model（YesSteveModel/LgeacyYSM），由 Horizon 玩家模型移植组制作；原模组作者：哥斯拉、端木、甜粽子及贡献者。"
 homepage = "https://github.com/YesSteveModel/YesSteveModel"
 api = "0.2"
 side = "client"
@@ -14,5 +14,5 @@ wasm_memory_mib = 256
 wasm_call_budget_ms = 8000
 
 [wasm]
-sha512 = "012a48876b8bb22f9d684c37b41a2ec731d302382af5c21312c56f31bf59753086cf696752899ca015bc17ca5943c2ebed9ab956fb430a5018a44d6f9b3fa079"
+sha512 = "06a4ad3fe12634fdc134a8c18ed19877a886faf5ebb23159440d8c16e1f74d64f5bd1c4cfd369e54dd27dce3000a39daccb2cdc9d2e496b631c89c94f0f230ed"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

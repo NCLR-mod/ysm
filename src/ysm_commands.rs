@@ -33,7 +33,7 @@ pub fn register(event: &mut RegisterClientCommandsEvent<'_>) {
 }
 
 fn say(host: &mut dyn ClientHost, line: impl AsRef<str>) {
-    let _ = host.chat_line(Text::literal(format!("[YSM] {}", line.as_ref())));
+    let _ = host.chat_line(Text::literal(format!("[玩家模型] {}", line.as_ref())));
 }
 
 /// Runs a slash command typed by the local player. Returns true when handled.
@@ -50,26 +50,26 @@ pub fn run(host: &mut dyn ClientHost, state: &mut dyn CommandState, line: &str) 
         "physics" => {
             let frames = state.physics_frames();
             if frames.is_empty() {
-                say(host, "no physics frames; enable 'Physics record' in the model menu (S tab)");
+                say(host, "当前没有物理帧；请先在模型界面的“设置”页开启“记录物理数据”");
                 return true;
             }
             if let Ok(path) = mod_api::ConfigPath::new("physics/latest.jsonl") {
                 let content = frames.join("\n") + "\n";
                 if host.data_files().write(&path, content.as_bytes()).is_ok() {
-                    say(host, format!("exported {} physics frames -> physics/latest.jsonl", frames.len()));
+                    say(host, format!("已导出 {} 帧物理数据 -> physics/latest.jsonl", frames.len()));
                 } else {
-                    say(host, "cannot write physics/latest.jsonl");
+                    say(host, "无法写入 physics/latest.jsonl");
                 }
             }
             return true;
         }
         "export" => {
             if arg.is_empty() {
-                say(host, "usage: /ysm export <model>");
+                say(host, "用法：/ysm export <模型>");
                 return true;
             }
             let Some(entry) = state.models().iter().find(|m| m.id == arg || m.display == arg) else {
-                say(host, format!("unknown model: {arg}"));
+                say(host, format!("未知模型：{arg}"));
                 return true;
             };
             let path = match mod_api::ConfigPath::new(&format!("export/{}.json", crate::sources::safe_file_name(&entry.id))) {
@@ -86,7 +86,7 @@ pub fn run(host: &mut dyn ClientHost, state: &mut dyn CommandState, line: &str) 
                 "physics": !entry.physics.is_empty(),
             });
             let _ = host.data_files().write(&path, info.to_string().as_bytes());
-            say(host, format!("exported {} -> export/", entry.id));
+            say(host, format!("已导出 {} -> export/", entry.id));
         }
         "export-all" => {
             let mut count = 0;
@@ -108,11 +108,11 @@ pub fn run(host: &mut dyn ClientHost, state: &mut dyn CommandState, line: &str) 
                     count += 1;
                 }
             }
-            say(host, format!("exported {count} model summaries"));
+            say(host, format!("已导出 {count} 个模型摘要"));
         }
         "select" => {
             if !state.models().iter().any(|m| m.id == arg) {
-                say(host, format!("unknown model: {arg}"));
+                say(host, format!("未知模型：{arg}"));
                 return true;
             }
             let tex = state.texture_index();
@@ -120,34 +120,34 @@ pub fn run(host: &mut dyn ClientHost, state: &mut dyn CommandState, line: &str) 
         }
         "info" => {
             let Some(entry) = state.models().iter().find(|m| Some(m.id.as_str()) == state.selected()) else {
-                say(host, "no model selected");
+                say(host, "未选择模型");
                 return true;
             };
             say(host, format!(
-                "{} | {} bones, {} animations, {} textures, {} controllers, physics={}",
+                "{} | 骨骼 {}，动画 {}，贴图 {}，控制器 {}，物理={}",
                 entry.display,
                 entry.geo.bones.len(),
                 entry.anims.animations.len(),
                 entry.textures.len(),
                 entry.controllers.controllers.len(),
-                !entry.physics.is_empty()
+                if entry.physics.is_empty() { "无" } else { "有" }
             ));
         }
         "reload" => {
             state.mark_reload();
-            say(host, "rescanning model directories");
+            say(host, "正在重新扫描模型目录");
         }
         "physics" => {
             if arg == "reset" {
                 state.reset_physics();
-                say(host, "physics reset");
+                say(host, "物理数据已重置");
             } else {
-                say(host, "physics: use /ysm physics reset");
+                say(host, "物理数据：请使用 /ysm physics reset");
             }
         }
         "molang" => {
             if arg.is_empty() {
-                say(host, "usage: /ysm molang <expr>");
+                say(host, "用法：/ysm molang <表达式>");
                 return true;
             }
             let pose = PoseInput {
@@ -159,9 +159,9 @@ pub fn run(host: &mut dyn ClientHost, state: &mut dyn CommandState, line: &str) 
         "debug" => {
             let debug = state.debug();
             state.set_debug(!debug);
-            say(host, format!("debug = {}", !debug));
+            say(host, format!("调试模式 = {}", if !debug { "开启" } else { "关闭" }));
         }
-        _ => say(host, "commands: export, export-all, select, info, reload, physics, molang, debug"),
+        _ => say(host, "可用命令：export、export-all、select、info、reload、physics、molang、debug"),
     }
     true
 }

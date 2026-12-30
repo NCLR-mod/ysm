@@ -468,7 +468,7 @@ fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
         log::warn!(
             "ysm: texture {name} of {model_id} is {width}x{height}, over the {MAX_TEXTURE_SIDE} cap"
         );
-        state.import_status = Some(format!("texture {name} is too large"));
+        state.import_status = Some(format!("贴图 {name} 尺寸过大"));
         return;
     }
     let decoded = {
@@ -514,7 +514,7 @@ fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
         }
         Err(error) => {
             log::warn!("ysm: cannot create texture {sprite} for {model_id}: {error:?}");
-            state.import_status = Some(format!("texture refused: {error:?}"));
+            state.import_status = Some(format!("贴图创建失败：{error:?}"));
         }
     }
 }
@@ -533,10 +533,10 @@ fn start_import(host: &dyn ClientHost) {
     if host.pick_data_files(MOD, &extensions) {
         with_state(|state| {
             state.import_poll = IMPORT_POLL_TICKS;
-            state.import_status = Some("picking".to_owned());
+            state.import_status = Some("正在选择文件…".to_owned());
         });
     } else {
-        with_state(|state| state.import_status = Some("picker unavailable".to_owned()));
+        with_state(|state| state.import_status = Some("无法打开文件选择器".to_owned()));
     }
 }
 
@@ -633,18 +633,18 @@ fn rects(at: &Layout) -> Rects {
         count: [x + 5.0 * UI_SCALE, y + 5.0 * UI_SCALE, 20.0 * UI_SCALE, 20.0 * UI_SCALE],
         texture: [x + 28.0 * UI_SCALE, y + 5.0 * UI_SCALE, 79.0 * UI_SCALE, 20.0 * UI_SCALE],
         star: [x + 110.0 * UI_SCALE, y + 5.0 * UI_SCALE, 20.0 * UI_SCALE, 20.0 * UI_SCALE],
-        star_category: [x + 288.0 * UI_SCALE, y + 5.0 * UI_SCALE, 18.0 * UI_SCALE, 18.0 * UI_SCALE],
-        all: [x + 328.0 * UI_SCALE, y + 5.0 * UI_SCALE, 18.0 * UI_SCALE, 18.0 * UI_SCALE],
-        import: [x + 357.0 * UI_SCALE, y + 5.0 * UI_SCALE, 18.0 * UI_SCALE, 18.0 * UI_SCALE],
+        star_category: [x + 288.0 * UI_SCALE, y + 5.0 * UI_SCALE, 24.0 * UI_SCALE, 18.0 * UI_SCALE],
+        all: [x + 316.0 * UI_SCALE, y + 5.0 * UI_SCALE, 24.0 * UI_SCALE, 18.0 * UI_SCALE],
+        import: [x + 344.0 * UI_SCALE, y + 5.0 * UI_SCALE, 24.0 * UI_SCALE, 18.0 * UI_SCALE],
         search: [x + 144.0 * UI_SCALE, y + 6.0 * UI_SCALE, 140.0 * UI_SCALE, 16.0 * UI_SCALE],
         prev: [x + 198.0 * UI_SCALE, y + 215.0 * UI_SCALE, 52.0 * UI_SCALE, 14.0 * UI_SCALE],
         next: [x + 308.0 * UI_SCALE, y + 215.0 * UI_SCALE, 52.0 * UI_SCALE, 14.0 * UI_SCALE],
         vanilla: [x + 5.0 * UI_SCALE, y + 215.0 * UI_SCALE, 79.0 * UI_SCALE, 14.0 * UI_SCALE],
         tabs: [
-            [x + 152.0 * UI_SCALE, y + 226.0 * UI_SCALE, 24.0 * UI_SCALE, 14.0 * UI_SCALE],
-            [x + 178.0 * UI_SCALE, y + 226.0 * UI_SCALE, 24.0 * UI_SCALE, 14.0 * UI_SCALE],
-            [x + 204.0 * UI_SCALE, y + 226.0 * UI_SCALE, 24.0 * UI_SCALE, 14.0 * UI_SCALE],
-            [x + 230.0 * UI_SCALE, y + 226.0 * UI_SCALE, 24.0 * UI_SCALE, 14.0 * UI_SCALE],
+            [x + 146.0 * UI_SCALE, y + 226.0 * UI_SCALE, 32.0 * UI_SCALE, 14.0 * UI_SCALE],
+            [x + 182.0 * UI_SCALE, y + 226.0 * UI_SCALE, 32.0 * UI_SCALE, 14.0 * UI_SCALE],
+            [x + 218.0 * UI_SCALE, y + 226.0 * UI_SCALE, 32.0 * UI_SCALE, 14.0 * UI_SCALE],
+            [x + 254.0 * UI_SCALE, y + 226.0 * UI_SCALE, 32.0 * UI_SCALE, 14.0 * UI_SCALE],
         ],
     }
 }
@@ -661,35 +661,55 @@ fn row_rect(at: &Layout, index: usize) -> [f32; 4] {
 
 /// Feature toggle rows shown on the settings tab.
 const SETTING_KEYS: [(&str, &str); 8] = [
-    ("enabled", "Model"),
-    ("hud", "Top-left model"),
-    ("arms", "First-person arms"),
-    ("sound", "Cue sounds"),
-    ("physics", "Physics"),
-    ("physics_rec", "Physics record"),
-    ("strict_signature", "Strict signature"),
-    ("debug", "Debug tracker"),
+    ("enabled", "启用玩家模型"),
+    ("hud", "左上角模型信息"),
+    ("arms", "第一人称手臂"),
+    ("sound", "动作音效"),
+    ("physics", "物理效果"),
+    ("physics_rec", "记录物理数据"),
+    ("strict_signature", "严格签名校验"),
+    ("debug", "调试追踪"),
 ];
+
+fn signature_label(status: Option<crate::signature::Status>) -> &'static str {
+    match status {
+        Some(crate::signature::Status::Unsigned) => "未签名",
+        Some(crate::signature::Status::Untrusted) => "未信任",
+        Some(crate::signature::Status::Verified) => "已验证",
+        Some(crate::signature::Status::Malformed) => "格式错误",
+        None => "未检查",
+    }
+}
 
 /// Debug tracker lines for the debug tab.
 fn debug_lines(state: &State, _host: &dyn ClientHost) -> Vec<String> {
     let mut lines = Vec::new();
-    lines.push(format!("models={} active={:?}", state.models.len(), state.selected));
     lines.push(format!(
-        "cache hot={} cold={} swept={}",
+        "模型数量={} 当前模型={}",
+        state.models.len(),
+        state.selected.as_deref().unwrap_or("原版")
+    ));
+    lines.push(format!(
+        "缓存：热={} 冷={} 已清理={}",
         state.cache_stats.hot, state.cache_stats.cold, state.cache_stats.swept
     ));
-    lines.push(format!("anim_override={:?}", state.anim_override));
-    if let Some((age, walk, ground, anim, tick)) = state.pose_debug.as_ref() {
-        lines.push(format!("pose age={age:.1} walk={walk:.2} g={ground}"));
-        lines.push(format!("anim={anim} tick={tick:.1}"));
-    }
-    lines.push(format!("pose_history={}", state.pose_history.len()));
-    lines.push(format!("physics_frames={}", state.physics_frames.len()));
     lines.push(format!(
-        "signature={:?} strict={}",
-        state.signature_status,
-        signature::strict()
+        "动作覆盖={}",
+        state.anim_override.as_deref().unwrap_or("自动（按控制器）")
+    ));
+    if let Some((age, walk, ground, anim, tick)) = state.pose_debug.as_ref() {
+        lines.push(format!(
+            "姿态：时长={age:.1} 移动={walk:.2} 着地={}",
+            if *ground { "是" } else { "否" }
+        ));
+        lines.push(format!("动作={anim} 进度={tick:.1}"));
+    }
+    lines.push(format!("姿态历史记录={}", state.pose_history.len()));
+    lines.push(format!("物理帧数={}", state.physics_frames.len()));
+    lines.push(format!(
+        "签名状态={} 严格校验={}",
+        signature_label(state.signature_status),
+        if signature::strict() { "开" } else { "关" }
     ));
     lines
 }
@@ -717,7 +737,7 @@ fn draw_tab_content(
                 flat_button(
                     draw,
                     rect,
-                    &format!("{label}: {}", if on { "ON" } else { "OFF" }),
+                    &format!("{label}：{}", if on { "开" } else { "关" }),
                     inside(rect, mouse),
                     on,
                 );
@@ -732,7 +752,7 @@ fn draw_tab_content(
                 .map(|e| e.anims.animations.keys().map(String::as_str).collect())
                 .unwrap_or_default();
             names.sort();
-            let mut rows = vec!["Auto (controller)".to_owned()];
+            let mut rows = vec!["自动（按控制器）".to_owned()];
             rows.extend(names.into_iter().take(7).map(str::to_owned));
             for (index, name) in rows.iter().enumerate() {
                 let rect = row_rect(at, index);
@@ -830,7 +850,7 @@ fn ensure_widgets<'a>(
         let areas = rects(&at);
         let mut group = Widgets::new();
         let mut field = TextField::new(areas.search, 64);
-        field.message = "YSM search".to_owned();
+        field.message = "搜索模型".to_owned();
         field.text_color = CREAM;
         let search = group.add_text_field(field);
         let prev = group.add_button(Button::new(areas.prev, Text::literal("<")));
@@ -951,18 +971,16 @@ pub struct Ysm;
 impl Hooks for Ysm {
     fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
         let _ = registrar.register_key_mapping(
-            KeyRegistration::new(KEY_MENU, "key.keyboard.y").label("Yes Steve Model"),
+            KeyRegistration::new(KEY_MENU, "key.keyboard.y").label("玩家模型界面"),
         );
-        let _ = registrar.register_setting(SettingSpec::toggle(
-            "enabled",
-            "ysm.setting.enabled",
-            true,
-        ));
-        let _ = registrar.register_setting(SettingSpec::toggle(
-            "debug",
-            "ysm.setting.debug",
-            false,
-        ));
+        let _ = registrar.register_setting(
+            SettingSpec::toggle("enabled", "启用玩家模型", true)
+                .tooltip("关闭后恢复原版玩家外观，不卸载模组。"),
+        );
+        let _ = registrar.register_setting(
+            SettingSpec::toggle("debug", "调试模式", false)
+                .tooltip("输出模型与动画调试信息，普通使用无需开启。"),
+        );
     }
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
@@ -1066,7 +1084,7 @@ impl Hooks for Ysm {
                 }
                 Err(error) => {
                     log::warn!("ysm: cannot load {name}: {error}");
-                    state.import_status = Some(format!("{name}: {error}"));
+                    state.import_status = Some(format!("导入 {name} 失败：{error}"));
                 }
             });
         }
@@ -1078,7 +1096,7 @@ impl Hooks for Ysm {
                     DataFileImport::Picking => {}
                     DataFileImport::Done { copied } => {
                         state.import_poll = 0;
-                        state.import_status = Some(format!("imported {copied} file(s)"));
+                        state.import_status = Some(format!("已导入 {copied} 个文件"));
                         if copied > 0 {
                             let files = sources::scan(&*host);
                             queue_files(state, files);
@@ -1086,7 +1104,7 @@ impl Hooks for Ysm {
                     }
                     DataFileImport::Unavailable => {
                         state.import_poll = 0;
-                        state.import_status = Some("picker unavailable".to_owned());
+                        state.import_status = Some("无法打开文件选择器".to_owned());
                     }
                     _ => {
                         state.import_poll = 0;
@@ -1341,7 +1359,7 @@ impl Hooks for Ysm {
             }
             if let Some(field) = widgets.group.text_field_mut(widgets.search) {
                 field.suggestion = if field.value().is_empty() {
-                    Some("Search".to_owned())
+                    Some("按名称搜索".to_owned())
                 } else {
                     None
                 };
@@ -1377,7 +1395,7 @@ impl Hooks for Ysm {
             let label = selected_entry
                 .and_then(|entry| entry.textures.get(state.texture_index))
                 .map(|texture| texture.name.clone())
-                .unwrap_or_else(|| "TEX".to_owned());
+                .unwrap_or_else(|| "贴图".to_owned());
             draw.text(&label, [areas.texture[0] + 6.0 * UI_SCALE, areas.texture[1] + 6.0 * UI_SCALE], CREAM, false);
         }
         let starred = state
@@ -1391,7 +1409,7 @@ impl Hooks for Ysm {
             if starred { (16.0, 0.0) } else { (0.0, 0.0) },
         ) {
             draw.text(
-                if starred { "*" } else { "o" },
+                if starred { "★" } else { "☆" },
                 [areas.star[0] + 7.0 * UI_SCALE, areas.star[1] + 6.0 * UI_SCALE],
                 CREAM,
                 false,
@@ -1446,7 +1464,7 @@ impl Hooks for Ysm {
         flat_button(
             draw,
             areas.vanilla,
-            "Vanilla",
+            "原版",
             inside(areas.vanilla, mouse),
             state.selected.is_none(),
         );
@@ -1454,7 +1472,14 @@ impl Hooks for Ysm {
         // Category and import icons on the main area's top right.
         flat_button(draw, areas.all, "", inside(areas.all, mouse), !state.star_only);
         if !icon(draw, [areas.all[0] + 1.0 * UI_SCALE, areas.all[1] + 1.0 * UI_SCALE, 16.0 * UI_SCALE, 16.0 * UI_SCALE], (32.0, 0.0)) {
-            draw.text("A", [areas.all[0] + 6.0 * UI_SCALE, areas.all[1] + 5.0 * UI_SCALE], CREAM, false);
+            let label = "全部";
+            let width = draw.text_width(label);
+            draw.text(
+                label,
+                [areas.all[0] + (areas.all[2] - width) / 2.0, areas.all[1] + (areas.all[3] - 8.0) / 2.0],
+                CREAM,
+                false,
+            );
         }
         flat_button(
             draw,
@@ -1468,7 +1493,14 @@ impl Hooks for Ysm {
             [areas.star_category[0] + 1.0 * UI_SCALE, areas.star_category[1] + 1.0 * UI_SCALE, 16.0 * UI_SCALE, 16.0 * UI_SCALE],
             (0.0, 0.0),
         ) {
-            draw.text("S", [areas.star_category[0] + 6.0 * UI_SCALE, areas.star_category[1] + 5.0 * UI_SCALE], CREAM, false);
+            let label = "收藏";
+            let width = draw.text_width(label);
+            draw.text(
+                label,
+                [areas.star_category[0] + (areas.star_category[2] - width) / 2.0, areas.star_category[1] + (areas.star_category[3] - 8.0) / 2.0],
+                CREAM,
+                false,
+            );
         }
         flat_button(draw, areas.import, "", inside(areas.import, mouse), false);
         if !icon(
@@ -1476,7 +1508,14 @@ impl Hooks for Ysm {
             [areas.import[0] + 1.0 * UI_SCALE, areas.import[1] + 1.0 * UI_SCALE, 16.0 * UI_SCALE, 16.0 * UI_SCALE],
             (80.0, 0.0),
         ) {
-            draw.text("I", [areas.import[0] + 6.0 * UI_SCALE, areas.import[1] + 5.0 * UI_SCALE], CREAM, false);
+            let label = "导入";
+            let width = draw.text_width(label);
+            draw.text(
+                label,
+                [areas.import[0] + (areas.import[2] - width) / 2.0, areas.import[1] + (areas.import[3] - 8.0) / 2.0],
+                CREAM,
+                false,
+            );
         }
 
         if state.tab == 0 {
@@ -1533,15 +1572,21 @@ impl Hooks for Ysm {
             false,
         );
         let debug = match state.pose_debug.as_ref() {
-            Some((age, walk, ground, anim, tick)) => {
-                format!("ysm 0.1.0 | age={age:.1} walk={walk:.2} g={} anim={anim} tick={tick:.1}", *ground as u8)
-            }
-            None => "ysm 0.1.0 (waiting for pose event)".to_owned(),
+            Some((age, walk, ground, anim, tick)) => format!(
+                "ysm 0.1.0 | 时长={age:.1} 移动={walk:.2} 着地={} 动作={anim} 进度={tick:.1}",
+                if *ground { "是" } else { "否" }
+            ),
+            None => "ysm 0.1.0（等待角色姿态数据）".to_owned(),
         };
-        draw.text(&debug, [at.x + 2.0 * UI_SCALE, at.y + 226.0 * UI_SCALE], DEBUG_GRAY, false);
+        let bottom_line: &str = if state.tab == 0 {
+            "左键选模型 · 右键换贴图 · ★ 收藏 · 顶部“导入”添加模型 · 按 Y 关闭"
+        } else {
+            &debug
+        };
+        draw.text(bottom_line, [at.x + 2.0 * UI_SCALE, at.y + 226.0 * UI_SCALE], DEBUG_GRAY, false);
         // One line of the recent 16 s of pose samples, so a walk's data is
         // readable after the fact: the player cannot watch numbers while moving.
-        if !state.pose_history.is_empty() {
+        if state.tab == 3 && !state.pose_history.is_empty() {
             let n = state.pose_history.len();
             let mut anims: Vec<(String, usize)> = Vec::new();
             let mut ground = 0usize;
@@ -1564,7 +1609,7 @@ impl Hooks for Ysm {
                 .map(|(a, c)| format!("{a} {}", c * 100 / n))
                 .collect();
             let hist = format!(
-                "hist({}s): {} | g1 {}% | maxwalk {:.2}",
+                "历史({}秒)：{} | 着地 {}% | 最大移动 {:.2}",
                 n / 4,
                 parts.join(" "),
                 ground * 100 / n,
@@ -1578,7 +1623,7 @@ impl Hooks for Ysm {
             draw.text(status, [at.x + 143.0 * UI_SCALE, at.y + 180.0 * UI_SCALE], GRAY, false);
         }
         // Bottom tab strip: models, settings, animation roulette, debug.
-        for (index, label) in ["M", "S", "A", "D"].iter().enumerate() {
+        for (index, label) in ["模型", "设置", "动作", "调试"].iter().enumerate() {
             let rect = areas.tabs[index];
             flat_button(draw, rect, label, inside(rect, mouse), state.tab as usize == index);
         }
