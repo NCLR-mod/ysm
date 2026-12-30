@@ -24,9 +24,11 @@ pub fn render(
     rgba: Option<(&[u8], u32, u32)>,
     out_w: u32,
     out_h: u32,
+    hidden: Option<&[usize]>,
 ) -> Vec<u8> {
     // The same bone matrices as world rendering, so the preview animates.
     let (world, visible, _) = render::bone_matrices(model, layers, pose, physics);
+    let blocked = hidden.map(|roots| render::subtree_mask(model, roots));
 
     // Gather the view-space quads: (corner xy in view units, view z, uv rect).
     struct ViewQuad {
@@ -43,7 +45,10 @@ pub fn render(
     };
     let mut quads: Vec<ViewQuad> = Vec::with_capacity(4096);
     for (index, bone) in model.bones.iter().enumerate() {
-        if bone.never_render || !visible.get(index).copied().unwrap_or(true) {
+        if bone.never_render
+            || !visible.get(index).copied().unwrap_or(true)
+            || blocked.as_ref().is_some_and(|mask| mask.get(index).copied().unwrap_or(false))
+        {
             continue;
         }
         for cube in &bone.cubes {

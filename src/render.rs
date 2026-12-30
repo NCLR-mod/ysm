@@ -837,7 +837,7 @@ pub fn bone_matrices(
 }
 
 /// Marks the given bones and all of their descendants.
-fn mark_subtrees(model: &Model, roots: &[usize]) -> Vec<bool> {
+pub fn subtree_mask(model: &Model, roots: &[usize]) -> Vec<bool> {
     let mut marked = vec![false; model.bones.len()];
     let mut stack = roots.to_vec();
     while let Some(index) = stack.pop() {
@@ -862,8 +862,8 @@ pub fn draw_world(
     subtree: Option<&[usize]>,
     hidden: Option<&[usize]>,
 ) {
-    let allowed = subtree.map(|roots| mark_subtrees(model, roots));
-    let blocked = hidden.map(|roots| mark_subtrees(model, roots));
+    let allowed = subtree.map(|roots| subtree_mask(model, roots));
+    let blocked = hidden.map(|roots| subtree_mask(model, roots));
     for (index, bone) in model.bones.iter().enumerate() {
         if bone.never_render
             || !visible.get(index).copied().unwrap_or(true)

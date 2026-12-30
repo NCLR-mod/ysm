@@ -15,6 +15,10 @@ pub struct ModelEntry {
     pub id: String,
     pub display: String,
     pub geo: Model,
+    /// Optional subtrees outside the character's `AllBody` group (tentacles,
+    /// effects, background, alternate forms...). Hidden by default and
+    /// enabled per model in the quick menu.
+    pub parts: Vec<geo::ModelPart>,
     pub anims: AnimFile,
     pub textures: Vec<Texture>,
     pub controllers: crate::controller::ControllerFile,
@@ -429,10 +433,12 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
         } else {
             geo.name.clone()
         };
+        let parts = geo.build_parts();
         return Ok(ModelEntry {
             id: id.to_owned(),
             display,
             geo,
+            parts,
             anims,
             textures,
             controllers,
@@ -463,10 +469,12 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
         } else {
             geo.name.clone()
         };
+        let parts = geo.build_parts();
         return Ok(ModelEntry {
             id: id.to_owned(),
             display,
             geo,
+            parts,
             anims,
             textures,
             controllers: controllers,
@@ -526,10 +534,12 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
     } else {
         geo.name.clone()
     };
+    let parts = geo.build_parts();
     Ok(ModelEntry {
         id: id.to_owned(),
         display,
         geo,
+        parts,
         anims,
         textures,
         controllers,

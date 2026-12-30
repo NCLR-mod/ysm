@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 pub const PREF_FILE: &str = "selection.json";
 pub const CACHE_FOLDER: &str = "cache";
-pub const SCHEMA: u32 = 3;
+pub const SCHEMA: u32 = 4;
 /// Hot pool: 24 h. Cold pool: 24-72 h. Older than 72 h is swept.
 pub const HOT_MS: u64 = 24 * 3600 * 1000;
 pub const COLD_MS: u64 = 72 * 3600 * 1000;
@@ -27,6 +27,9 @@ pub struct Preferences {
     pub texture: usize,
     pub stars: Vec<String>,
     pub settings: HashMap<String, bool>,
+    /// Per-model optional extra parts the player enabled; absent means only the
+    /// main character is shown.
+    pub parts_enabled: HashMap<String, Vec<String>>,
     pub anim_override: Option<String>,
     /// True when loaded from schema < 3, where the texture index followed the
     /// old alphabetical order (auxiliary `arrow` icon at slot 0).
@@ -78,6 +81,23 @@ impl Preferences {
                     .collect()
             })
             .unwrap_or_default();
+        let parts_enabled = value
+            .get("parts_enabled")
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(model, list)| {
+                        let keys = list
+                            .as_array()?
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>();
+                        Some((model.clone(), keys))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         // Schema 1 persisted the debug animation override across launches; a
         // stale value (e.g. "idle") froze both the preview and the world model
         // in one animation. Drop it once when migrating to schema 2.
@@ -96,6 +116,7 @@ impl Preferences {
             texture,
             stars,
             settings,
+            parts_enabled,
             anim_override,
             legacy_texture: schema < 3,
         }
@@ -117,6 +138,7 @@ impl Preferences {
             "texture": self.texture,
             "stars": self.stars,
             "settings": settings,
+            "parts_enabled": self.parts_enabled,
             "anim_override": self.anim_override,
         });
         if let Ok(bytes) = serde_json::to_vec_pretty(&value) {

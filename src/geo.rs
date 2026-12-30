@@ -35,6 +35,19 @@ pub struct Bone {
     pub children: Vec<usize>,
 }
 
+/// An optional subtree outside the character's `AllBody` group (tentacles,
+/// effects, background, alternate form, accessories...).
+#[derive(Clone, Debug)]
+pub struct ModelPart {
+    /// Stable key persisted in preferences (`bone#index`).
+    pub key: String,
+    /// Short display name shown in the extra-parts menu.
+    pub label: String,
+    /// Top-most bone(s) of the optional subtree.
+    pub roots: Vec<usize>,
+    pub quads: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct Model {
     pub tex_w: f32,
@@ -50,6 +63,243 @@ pub struct Model {
     /// Lazily built animation-bone-name resolver; rebuilding four hash maps per
     /// frame was a large share of the first-person/render cost for big models.
     pub(crate) bone_lookup: std::sync::OnceLock<crate::render::BoneLookup>,
+}
+
+fn subtree_quads(model: &Model, root: usize) -> usize {
+    if root >= model.bones.len() {
+        return 0;
+    }
+    let mut seen = vec![false; model.bones.len()];
+    let mut stack = vec![root];
+    let mut total = 0usize;
+    while let Some(index) = stack.pop() {
+        if index >= seen.len() || seen[index] {
+            continue;
+        }
+        seen[index] = true;
+        let bone = &model.bones[index];
+        total += bone.cubes.iter().map(|cube| cube.quads.len()).sum::<usize>();
+        stack.extend_from_slice(&bone.children);
+    }
+    total
+}
+
+fn subtree_bones(model: &Model, root: usize) -> usize {
+    if root >= model.bones.len() {
+        return 0;
+    }
+    let mut seen = vec![false; model.bones.len()];
+    let mut stack = vec![root];
+    let mut total = 0usize;
+    while let Some(index) = stack.pop() {
+        if index >= seen.len() || seen[index] {
+            continue;
+        }
+        seen[index] = true;
+        total += 1;
+        stack.extend_from_slice(&model.bones[index].children);
+    }
+    total
+}
+
+fn has_standard_body_anchors(model: &Model, root: usize) -> bool {
+    let mut needed = ["head", "leftarm", "rightarm", "leftleg", "rightleg"]
+        .iter()
+        .map(|name| (name.to_string(), false))
+        .collect::<Vec<_>>();
+    let mut seen = vec![false; model.bones.len()];
+    let mut stack = vec![root];
+    let mut missing = needed.len();
+    while let Some(index) = stack.pop() {
+        if index >= seen.len() || seen[index] {
+            continue;
+        }
+        seen[index] = true;
+        let name = model.bones[index].name.trim().to_ascii_lowercase();
+        for (want, found) in &mut needed {
+            if !*found && name == *want {
+                *found = true;
+                missing -= 1;
+            }
+        }
+        if missing == 0 {
+            return true;
+        }
+        stack.extend_from_slice(&model.bones[index].children);
+    }
+    false
+}
+
+fn part_label(name: &str, ordinal: usize) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    let exact = match lower.as_str() {
+        "midtentacle" => Some("中部触手"),
+        "tentacle_0_1" => Some("前方触手"),
+        "leftleg_tentacle" => Some("左腿触手"),
+        "rightleg_tentacle" => Some("右腿触手"),
+        "leftarm_tentacle" => Some("左臂触手"),
+        "rightarm_tentacle" => Some("右臂触手"),
+        "kou_tentacle" => Some("口部触手"),
+        "cum_inside" => Some("内部特效"),
+        "ball" => Some("球形装饰"),
+        "ysmglowtexiao" => Some("发光特效"),
+        "penis" => Some("附加部件"),
+        "mroot_mortis" => Some("另一形态"),
+        "root_dragon" => Some("龙形部件"),
+        "backgrounds" | "background" => Some("背景"),
+        "oura" => Some("光环特效"),
+        "enderman" => Some("末影人装饰"),
+        _ => None,
+    };
+    if let Some(label) = exact {
+        return label.to_owned();
+    }
+    if lower.contains("tentacle") {
+        "触手部件".to_owned()
+    } else if lower.contains("background") {
+        "背景".to_owned()
+    } else if lower.contains("texiao") || lower.contains("effect") || lower.contains("glow") {
+        "特效".to_owned()
+    } else if lower.contains("wing") {
+        "翅膀".to_owned()
+    } else if lower.contains("tail") {
+        "尾巴".to_owned()
+    } else if lower.contains("sword") || lower.contains("weapon") {
+        "武器".to_owned()
+    } else if lower.contains("hair") {
+        "头发".to_owned()
+    } else if lower.contains("dress") || lower.contains("cloth") {
+        "服饰".to_owned()
+    } else {
+        format!("附加部件 {}", ordinal + 1)
+    }
+}
+
+impl Model {
+    /// Splits the model into the main character (`AllBody` subtree) and the
+    /// optional top-level branches outside it. Every returned part is hidden
+    /// by default and can be enabled independently in the quick menu.
+    pub fn build_parts(&self) -> Vec<ModelPart> {
+        if self.bones.is_empty() {
+            return Vec::new();
+        }
+        // Primary rule: YSM's standard `AllBody` bone is the character body.
+        // When several match (variant wrappers), use the one with the most quads.
+        let mut core: Option<(usize, usize)> = None;
+        for (index, bone) in self.bones.iter().enumerate() {
+            if bone.name.trim().eq_ignore_ascii_case("allbody") {
+                let quads = subtree_quads(self, index);
+                if core.is_none_or(|(_, best)| quads > best) {
+                    core = Some((index, quads));
+                }
+            }
+        }
+        // Fallback: deepest bone whose subtree still contains the full standard
+        // humanoid skeleton (head + both arms + both legs).
+        if core.is_none() {
+            let mut best: Option<(usize, usize, usize)> = None; // (index, depth, bones)
+            for index in 0..self.bones.len() {
+                if !has_standard_body_anchors(self, index) {
+                    continue;
+                }
+                let mut depth = 0usize;
+                let mut cursor = index;
+                while let Some(parent) = self.bones[cursor].parent {
+                    if parent == cursor {
+                        break;
+                    }
+                    depth += 1;
+                    cursor = parent;
+                }
+                let bones = subtree_bones(self, index);
+                let better = best.is_none_or(|(_, best_depth, best_bones)| {
+                    depth > best_depth || (depth == best_depth && bones < best_bones)
+                });
+                if better {
+                    best = Some((index, depth, bones));
+                }
+            }
+            core = best.map(|(index, _, _)| (index, subtree_quads(self, index)));
+        }
+        let Some((core_root, _)) = core else {
+            // Unknown layout: hide nothing rather than risk cutting off the body.
+            return Vec::new();
+        };
+
+        // Mark the core body subtree and every ancestor that leads to it.
+        let mut in_core = vec![false; self.bones.len()];
+        let mut stack = vec![core_root];
+        while let Some(index) = stack.pop() {
+            if index >= in_core.len() || in_core[index] {
+                continue;
+            }
+            in_core[index] = true;
+            stack.extend_from_slice(&self.bones[index].children);
+        }
+        let mut on_core_path = vec![false; self.bones.len()];
+        let mut cursor = Some(core_root);
+        while let Some(index) = cursor {
+            if index >= on_core_path.len() || on_core_path[index] {
+                break;
+            }
+            on_core_path[index] = true;
+            cursor = self.bones[index].parent;
+        }
+
+        let mut raw: Vec<(usize, usize, String)> = Vec::new();
+        let mut visited = vec![false; self.bones.len()];
+        fn collect(
+            model: &Model,
+            index: usize,
+            core_root: usize,
+            on_core_path: &[bool],
+            raw: &mut Vec<(usize, usize, String)>,
+            visited: &mut [bool],
+        ) {
+            if index >= model.bones.len() || visited[index] {
+                return;
+            }
+            visited[index] = true;
+            if index == core_root || !on_core_path[index] {
+                if index == core_root {
+                    return;
+                }
+                let quads = subtree_quads(model, index);
+                if quads > 0 {
+                    raw.push((index, quads, model.bones[index].name.clone()));
+                }
+                return;
+            }
+            for &child in &model.bones[index].children {
+                collect(model, child, core_root, on_core_path, raw, visited);
+            }
+        }
+        for &root in &self.roots {
+            collect(self, root, core_root, &on_core_path, &mut raw, &mut visited);
+        }
+        raw.sort_by(|a, b| b.1.cmp(&a.1));
+
+        let mut used: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut parts = Vec::with_capacity(raw.len());
+        for (ordinal, (root, quads, name)) in raw.into_iter().enumerate() {
+            let base = part_label(&name, ordinal);
+            let count = used.entry(base.clone()).or_insert(0);
+            *count += 1;
+            let label = if *count == 1 {
+                base
+            } else {
+                format!("{base} {}", *count)
+            };
+            let key = format!("{}#{}", name.to_ascii_lowercase(), root);
+            parts.push(ModelPart {
+                key,
+                label,
+                roots: vec![root],
+                quads,
+            });
+        }
+        parts
+    }
 }
 
 fn number(value: &Value, key: &str, default: f32) -> f32 {

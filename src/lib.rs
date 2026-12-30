@@ -48,6 +48,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const MOD: &str = "ysm";
 /// The key that opens the model picker.
 const KEY_MENU: &str = "menu";
+/// The key held down to open the compact action / parts / interaction menu.
+const KEY_ACTION: &str = "action_menu";
+/// How long Z must be held before the quick menu opens.
+const LONG_PRESS_MS: u64 = 450;
 /// The saved selection in the mod's data folder.
 const SELECTION_FILE: &str = "selection.json";
 /// A dynamic texture may be at most this wide (the atlas half's cap).
@@ -114,7 +118,21 @@ struct State {
     widgets: Option<ScreenWidgets>,
     /// Versioned preferences: per-feature toggles and animation override.
     settings: HashMap<String, bool>,
+    /// Per-model optional extra-part keys the player enabled; absent/empty
+    /// means only the character body (`AllBody`) is shown.
+    parts_enabled: HashMap<String, Vec<String>>,
     anim_override: Option<String>,
+    /// Quick menu opened by holding Z: true while its compact screen is active.
+    quick_menu: bool,
+    /// Quick menu tab: 0 actions, 1 extra parts, 2 special interactions.
+    quick_tab: u8,
+    /// Paged animation list index (shared by the Y action tab and quick menu).
+    action_page: usize,
+    /// Paged extra-parts list index in the quick menu.
+    part_page: usize,
+    /// Long-press state for the Z key.
+    z_hold_start: Option<u64>,
+    z_hold_fired: bool,
     /// Two-pool cache occupancy and the last maintenance timestamp.
     cache_stats: storage::CacheStats,
     last_cache_sweep: u64,
@@ -195,7 +213,14 @@ impl Default for State {
             stars: Vec::new(),
             widgets: None,
             settings: HashMap::new(),
+            parts_enabled: HashMap::new(),
             anim_override: None,
+            quick_menu: false,
+            quick_tab: 0,
+            action_page: 0,
+            part_page: 0,
+            z_hold_start: None,
+            z_hold_fired: false,
             cache_stats: storage::CacheStats::default(),
             last_cache_sweep: 0,
             tab: 0,
@@ -316,9 +341,6 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
             return None;
         }
         let texture_index = state.texture_index.min(textures.len() - 1);
-        if state.active.is_none() {
-            return None;
-        }
         Some((model_id, texture_index))
     });
     let Some((model_id, texture_index)) = wanted else {
@@ -361,6 +383,7 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
             .as_ref()
             .map(|rgba| (rgba.as_slice(), texture.width, texture.height));
         let entry = &state.models[index];
+        let hidden = hidden_part_roots(state, entry);
         let memory = state.anims.entry(2).or_default();
         let values = render::base_vars(&pose, pose.age - memory.start);
         let mut vars = crate::molang::Vars::new(&values);
@@ -382,6 +405,7 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
                 rgba,
                 PREVIEW_W,
                 PREVIEW_H,
+                if hidden.is_empty() { None } else { Some(hidden.as_slice()) },
             ),
             PREVIEW_W,
             PREVIEW_H,
@@ -529,6 +553,11 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
             let mut vars = crate::molang::Vars::new(&values);
             let animation = choose_with_override(entry, &mut memory, &pose, &mut vars, now, None);
             let mut physics = crate::physics::PhysicsBank::default();
+            let hidden: Vec<usize> = entry
+                .parts
+                .iter()
+                .flat_map(|part| part.roots.iter().copied())
+                .collect();
             Some(preview::render(
                 &entry.geo,
                 &animation,
@@ -537,6 +566,7 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
                 rgba,
                 CARD_PREVIEW_W,
                 CARD_PREVIEW_H,
+                if hidden.is_empty() { None } else { Some(hidden.as_slice()) },
             ))
         });
         let Some(pixels) = rendered else { continue; };
@@ -580,10 +610,54 @@ fn save_selection(host: &dyn ClientHost, state: &State) {
         texture: state.texture_index,
         stars: state.stars.clone(),
         settings: state.settings.clone(),
+        parts_enabled: state.parts_enabled.clone(),
         anim_override: state.anim_override.clone(),
         legacy_texture: false,
     };
     prefs.save(host);
+}
+
+/// Extra part keys the player enabled for one model.
+fn enabled_parts<'a>(state: &'a State, model_id: &str) -> &'a [String] {
+    state
+        .parts_enabled
+        .get(model_id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn part_is_enabled(state: &State, model_id: &str, key: &str) -> bool {
+    enabled_parts(state, model_id).iter().any(|item| item == key)
+}
+
+fn toggle_part(state: &mut State, model_id: &str, key: &str) {
+    let list = state.parts_enabled.entry(model_id.to_owned()).or_default();
+    if let Some(position) = list.iter().position(|item| item == key) {
+        list.remove(position);
+    } else {
+        list.push(key.to_owned());
+    }
+    state.preview_last = 0;
+    state.dirty = true;
+}
+
+fn set_model_parts(state: &mut State, model_id: &str, keys: Vec<String>) {
+    state.parts_enabled.insert(model_id.to_owned(), keys);
+    state.preview_last = 0;
+    state.dirty = true;
+}
+
+/// Roots of every optional part that is currently off for `entry`; hidden by
+/// default so imported models only show the character body.
+pub(crate) fn hidden_part_roots(state: &State, entry: &model::ModelEntry) -> Vec<usize> {
+    let enabled = enabled_parts(state, &entry.id);
+    let mut roots = Vec::new();
+    for part in &entry.parts {
+        if !enabled.iter().any(|key| key == &part.key) {
+            roots.extend_from_slice(&part.roots);
+        }
+    }
+    roots
 }
 
 /// Queues `.ysm` files not seen yet (or changed since) for parsing.
@@ -1042,6 +1116,22 @@ fn debug_lines(state: &State, _host: &dyn ClientHost) -> Vec<String> {
     lines
 }
 
+/// Animation choices for a model: the automatic state-machine entry (`None`)
+/// followed by every animation name in sorted order.
+fn animation_entries(entry: Option<&model::ModelEntry>) -> Vec<Option<String>> {
+    let mut names: Vec<String> = entry
+        .map(|e| e.anims.animations.keys().cloned().collect())
+        .unwrap_or_default();
+    names.sort();
+    let mut rows = vec![None];
+    rows.extend(names.into_iter().map(Some));
+    rows
+}
+
+fn page_count(items: usize, per_page: usize) -> usize {
+    items.saturating_sub(1) / per_page.max(1) + 1
+}
+
 /// Draws the settings, animation roulette or debug tab in the right-hand area.
 fn draw_tab_content(
     draw: &mut dyn mod_api::DrawContext,
@@ -1069,20 +1159,20 @@ fn draw_tab_content(
                 .selected
                 .as_deref()
                 .and_then(|id| state.models.iter().find(|m| m.id == id));
-            let mut names: Vec<&str> = entry
-                .map(|e| e.anims.animations.keys().map(String::as_str).collect())
-                .unwrap_or_default();
-            names.sort();
-            let mut rows = vec!["自动（按控制器）".to_owned()];
-            rows.extend(names.into_iter().take(7).map(str::to_owned));
-            for (index, name) in rows.iter().enumerate() {
-                let rect = row_rect(at, index);
-                let active = if index == 0 {
-                    state.anim_override.is_none()
-                } else {
-                    state.anim_override.as_deref() == Some(name.as_str())
+            let rows = animation_entries(entry);
+            let pages = page_count(rows.len(), 7);
+            let page = state.action_page.min(pages - 1);
+            for slot in 0..7 {
+                let Some(row) = rows.get(page * 7 + slot) else {
+                    break;
                 };
-                flat_button(draw, rect, name, inside(rect, mouse), active);
+                let rect = row_rect(at, slot);
+                let active = match row {
+                    None => state.anim_override.is_none(),
+                    Some(name) => state.anim_override.as_deref() == Some(name.as_str()),
+                };
+                let label = row.as_deref().unwrap_or("自动（按控制器）");
+                flat_button(draw, rect, label, inside(rect, mouse), active);
             }
         }
         3 => {
@@ -1173,6 +1263,533 @@ fn flat_button(
         CREAM,
         false,
     );
+}
+
+/// Truncates a label with an ellipsis so it fits inside `max_width` GUI pixels.
+fn fit_text(draw: &dyn mod_api::DrawContext, text: &str, max_width: f32) -> String {
+    if draw.text_width(text) <= max_width {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let candidate = format!("{out}{ch}…");
+        if draw.text_width(&candidate) > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+/// Draws the shared list pager (previous / page / next) at the bottom of the
+/// panel, used by the Y action tab and the compact quick menu.
+fn draw_pager(
+    draw: &mut dyn mod_api::DrawContext,
+    at: &Layout,
+    page: usize,
+    pages: usize,
+    mouse: [f32; 2],
+    prev: [f32; 4],
+    next: [f32; 4],
+) {
+    if pages <= 1 {
+        return;
+    }
+    flat_button(draw, prev, "上一页", inside(prev, mouse), false);
+    flat_button(draw, next, "后一页", inside(next, mouse), false);
+    let info = format!("{}/{}", page + 1, pages);
+    let width = draw.text_width(&info);
+    draw.text(
+        &info,
+        [
+            at.x + 328.0 * UI_SCALE - width / 2.0,
+            at.y + 266.0 * UI_SCALE,
+        ],
+        CREAM,
+        false,
+    );
+}
+
+struct QuickRects {
+    action_tab: [f32; 4],
+    parts_tab: [f32; 4],
+    interact_tab: [f32; 4],
+    close: [f32; 4],
+}
+
+fn quick_rects(at: &Layout) -> QuickRects {
+    let s = UI_SCALE;
+    QuickRects {
+        action_tab: [at.x + 170.0 * s, at.y + 8.0 * s, 72.0 * s, 26.0 * s],
+        parts_tab: [at.x + 246.0 * s, at.y + 8.0 * s, 72.0 * s, 26.0 * s],
+        interact_tab: [at.x + 322.0 * s, at.y + 8.0 * s, 78.0 * s, 26.0 * s],
+        close: [at.x + 424.0 * s, at.y + 8.0 * s, 58.0 * s, 26.0 * s],
+    }
+}
+
+fn toggle_setting(state: &mut State, host: &dyn ClientHost, key: &str, default: bool) {
+    let current = pref_bool(state, host, key, default);
+    state.settings.insert(key.to_owned(), !current);
+    state.dirty = true;
+}
+
+/// Renders the compact menu opened by holding Z: animated preview on the left
+/// and actions / extra parts / special interactions on the right.
+fn draw_quick_menu(
+    draw: &mut dyn mod_api::DrawContext,
+    host: &dyn ClientHost,
+    state: &mut State,
+    at: &Layout,
+    mouse: [f32; 2],
+) {
+    let s = UI_SCALE;
+    let areas = rects(at);
+    let qr = quick_rects(at);
+    let selected_entry = state
+        .selected
+        .as_deref()
+        .and_then(|id| state.models.iter().find(|model| model.id == id));
+
+    // Clamp the current page before borrowing model data for drawing.
+    if state.quick_tab == 0 {
+        let pages = page_count(animation_entries(selected_entry).len(), 7);
+        state.action_page = state.action_page.min(pages - 1);
+    } else if state.quick_tab == 1 {
+        let parts = selected_entry.map(|entry| entry.parts.len()).unwrap_or(0);
+        let pages = page_count(parts, 6);
+        state.part_page = state.part_page.min(pages - 1);
+    }
+
+    draw.fill([0.0, 0.0, draw.size()[0], draw.size()[1]], OVERLAY);
+    draw.fill([at.x, at.y, PANEL_W, PANEL_H], GAP_BG);
+    draw.fill([at.x, at.y, 158.0 * s, PANEL_H], BG);
+    draw.fill(
+        [at.x + 164.0 * s, at.y, PANEL_W - 164.0 * s, PANEL_H],
+        BG,
+    );
+
+    // Left: animated preview of the selected model, with a summary underneath.
+    let _ = draw.push_clip(at.preview_clip());
+    let preview = state
+        .preview_uploaded
+        .as_ref()
+        .map(|(_, _, width, height)| (*width, *height));
+    if let Some((width, height)) = preview {
+        draw.sprite(
+            PREVIEW_ID,
+            [0.0, 0.0, width as f32, height as f32],
+            at.preview_sprite_dst(width, height),
+            None,
+        );
+    } else {
+        let label = "暂无预览";
+        let width = draw.text_width(label);
+        let clip = at.preview_clip();
+        draw.text(
+            label,
+            [
+                clip[0] + (clip[2] - width) / 2.0,
+                clip[1] + clip[3] / 2.0 - 4.0,
+            ],
+            GRAY,
+            false,
+        );
+    }
+    let _ = draw.pop_clip();
+
+    let left_width = 140.0 * s;
+    let model_name = selected_entry
+        .map(|entry| entry.display.as_str())
+        .unwrap_or("未选择模型");
+    let lines = wrap_lines(draw, model_name, left_width, 2);
+    let mut line_y = at.y + 226.0 * s;
+    for line in &lines {
+        let line = fit_text(draw, line, left_width);
+        let width = draw.text_width(&line);
+        draw.text(
+            &line,
+            [at.x + (158.0 * s - width) / 2.0, line_y],
+            CREAM,
+            false,
+        );
+        line_y += 10.0 * s;
+    }
+    let action_text = format!(
+        "动作：{}",
+        state.anim_override.as_deref().unwrap_or("自动")
+    );
+    let action_text = fit_text(draw, &action_text, left_width);
+    draw.text(
+        &action_text,
+        [at.x + 9.0 * s, at.y + 250.0 * s],
+        GRAY,
+        false,
+    );
+    let enabled_count = selected_entry
+        .map(|entry| {
+            let enabled = enabled_parts(state, &entry.id);
+            entry
+                .parts
+                .iter()
+                .filter(|part| enabled.iter().any(|key| key == &part.key))
+                .count()
+        })
+        .unwrap_or(0);
+    let part_text = if enabled_count == 0 {
+        "部件：仅人物".to_owned()
+    } else {
+        format!("部件：开启 {enabled_count} 个")
+    };
+    draw.text(
+        &fit_text(draw, &part_text, left_width),
+        [at.x + 9.0 * s, at.y + 263.0 * s],
+        GRAY,
+        false,
+    );
+    draw.text(
+        "长按 Z 快捷菜单",
+        [at.x + 9.0 * s, at.y + 286.0 * s],
+        DEBUG_GRAY,
+        false,
+    );
+
+    // Right top tabs and close button.
+    flat_button(
+        draw,
+        qr.action_tab,
+        "动作",
+        inside(qr.action_tab, mouse),
+        state.quick_tab == 0,
+    );
+    flat_button(
+        draw,
+        qr.parts_tab,
+        "部件",
+        inside(qr.parts_tab, mouse),
+        state.quick_tab == 1,
+    );
+    flat_button(
+        draw,
+        qr.interact_tab,
+        "交互",
+        inside(qr.interact_tab, mouse),
+        state.quick_tab == 2,
+    );
+    flat_button(draw, qr.close, "关闭", inside(qr.close, mouse), false);
+
+    match state.quick_tab {
+        0 => {
+            let rows = animation_entries(selected_entry);
+            let pages = page_count(rows.len(), 7);
+            let page = state.action_page.min(pages - 1);
+            for slot in 0..7 {
+                let Some(row) = rows.get(page * 7 + slot) else {
+                    break;
+                };
+                let rect = row_rect(at, slot);
+                let active = match row {
+                    None => state.anim_override.is_none(),
+                    Some(name) => state.anim_override.as_deref() == Some(name.as_str()),
+                };
+                let label = row.as_deref().unwrap_or("自动（按控制器）");
+                let label = fit_text(draw, label, rect[2] - 10.0);
+                flat_button(draw, rect, &label, inside(rect, mouse), active);
+            }
+            draw_pager(draw, at, page, pages, mouse, areas.prev, areas.next);
+        }
+        1 => {
+            let parts = selected_entry
+                .map(|entry| entry.parts.as_slice())
+                .unwrap_or(&[]);
+            let enabled = selected_entry
+                .map(|entry| enabled_parts(state, &entry.id))
+                .unwrap_or(&[]);
+            let pages = page_count(parts.len(), 6);
+            let page = state.part_page.min(pages - 1);
+            for slot in 0..6 {
+                let Some(part) = parts.get(page * 6 + slot) else {
+                    break;
+                };
+                let rect = row_rect(at, slot);
+                let on = enabled.iter().any(|key| key == &part.key);
+                let label = fit_text(
+                    draw,
+                    &format!("{}：{}", part.label, if on { "开" } else { "关" }),
+                    rect[2] - 10.0,
+                );
+                flat_button(draw, rect, &label, inside(rect, mouse), on);
+            }
+            let row = row_rect(at, 6);
+            let half = (row[2] - 4.0) / 2.0;
+            let only_character = [row[0], row[1], half, row[3]];
+            let all_parts = [row[0] + half + 4.0, row[1], half, row[3]];
+            let enabled_count = parts
+                .iter()
+                .filter(|part| enabled.iter().any(|key| key == &part.key))
+                .count();
+            flat_button(
+                draw,
+                only_character,
+                "仅人物",
+                inside(only_character, mouse),
+                parts.is_empty() || enabled_count == 0,
+            );
+            flat_button(
+                draw,
+                all_parts,
+                "全部开启",
+                inside(all_parts, mouse),
+                !parts.is_empty() && enabled_count == parts.len(),
+            );
+            draw_pager(draw, at, page, pages, mouse, areas.prev, areas.next);
+            let status = if parts.is_empty() {
+                "当前模型没有额外模型".to_owned()
+            } else {
+                format!("已开启 {enabled_count}/{} 个部件（默认仅人物）", parts.len())
+            };
+            draw.text(
+                &fit_text(draw, &status, 316.0 * s),
+                [at.x + 170.0 * s, at.y + 298.0 * s],
+                GRAY,
+                false,
+            );
+        }
+        _ => {
+            let texture_name = selected_entry
+                .and_then(|entry| entry.textures.get(state.texture_index))
+                .map(|texture| texture.name.clone())
+                .unwrap_or_else(|| "无".to_owned());
+            let next_model = if state.models.len() < 2 {
+                "仅一个模型".to_owned()
+            } else {
+                let next = match state
+                    .selected
+                    .as_deref()
+                    .and_then(|id| state.models.iter().position(|model| model.id == id))
+                {
+                    Some(index) => (index + 1) % state.models.len(),
+                    None => 0,
+                };
+                state.models[next].display.clone()
+            };
+            let arms_on = pref_bool(state, host, "arms", true);
+            let body_on = pref_bool(state, host, "body", false);
+            let hud_on = pref_bool(state, host, "hud", true);
+            let labels: Vec<String> = vec![
+                "重置动作（自动）".to_owned(),
+                format!("切换贴图（{}）", texture_name),
+                format!("切换模型（{}）", next_model),
+                format!("第一人称手臂：{}", if arms_on { "开" } else { "关" }),
+                format!("第一人称身体：{}", if body_on { "开" } else { "关" }),
+                format!("左上角模型信息：{}", if hud_on { "开" } else { "关" }),
+                "关闭快捷菜单".to_owned(),
+            ];
+            let actives = [
+                state.anim_override.is_none(),
+                false,
+                false,
+                arms_on,
+                body_on,
+                hud_on,
+                false,
+            ];
+            for (index, label) in labels.iter().enumerate() {
+                let rect = row_rect(at, index);
+                let label = fit_text(draw, label, rect[2] - 10.0);
+                flat_button(draw, rect, &label, inside(rect, mouse), actives[index]);
+            }
+            draw.text(
+                "部件页默认仅显示人物，可按需开启额外模型",
+                [at.x + 170.0 * s, at.y + 298.0 * s],
+                DEBUG_GRAY,
+                false,
+            );
+        }
+    }
+}
+
+/// Handles a click inside the compact quick menu. Returns true when the click
+/// was inside the panel (consumed by this screen).
+fn quick_menu_click(
+    state: &mut State,
+    host: &dyn ClientHost,
+    at: &Layout,
+    mouse: [f32; 2],
+) -> bool {
+    if !inside(at.panel(), mouse) {
+        return false;
+    }
+    let qr = quick_rects(at);
+    if inside(qr.close, mouse) {
+        CLOSE_REQUIRED.store(true, Ordering::Relaxed);
+        return true;
+    }
+    if inside(qr.action_tab, mouse) {
+        state.quick_tab = 0;
+        return true;
+    }
+    if inside(qr.parts_tab, mouse) {
+        state.quick_tab = 1;
+        return true;
+    }
+    if inside(qr.interact_tab, mouse) {
+        state.quick_tab = 2;
+        return true;
+    }
+    let areas = rects(at);
+    match state.quick_tab {
+        0 => {
+            let selected = state
+                .selected
+                .as_deref()
+                .and_then(|id| state.models.iter().find(|model| model.id == id));
+            let rows = animation_entries(selected);
+            let pages = page_count(rows.len(), 7);
+            let page = state.action_page.min(pages - 1);
+            if inside(areas.prev, mouse) {
+                if page > 0 {
+                    state.action_page = page - 1;
+                }
+                return true;
+            }
+            if inside(areas.next, mouse) {
+                if page + 1 < pages {
+                    state.action_page = page + 1;
+                }
+                return true;
+            }
+            for slot in 0..7 {
+                if !inside(row_rect(at, slot), mouse) {
+                    continue;
+                }
+                let Some(row) = rows.get(page * 7 + slot) else {
+                    return true;
+                };
+                state.anim_override = row.clone();
+                state.preview_last = 0;
+                state.dirty = true;
+                return true;
+            }
+        }
+        1 => {
+            let selected = state
+                .selected
+                .clone()
+                .and_then(|id| state.models.iter().position(|model| model.id == id));
+            let Some(model_index) = selected else {
+                return true;
+            };
+            let model_id = state.models[model_index].id.clone();
+            let part_count = state.models[model_index].parts.len();
+            let pages = page_count(part_count, 6);
+            let page = state.part_page.min(pages - 1);
+            if inside(areas.prev, mouse) {
+                if page > 0 {
+                    state.part_page = page - 1;
+                }
+                return true;
+            }
+            if inside(areas.next, mouse) {
+                if page + 1 < pages {
+                    state.part_page = page + 1;
+                }
+                return true;
+            }
+            for slot in 0..6 {
+                if !inside(row_rect(at, slot), mouse) {
+                    continue;
+                }
+                let index = page * 6 + slot;
+                if let Some(part) = state.models[model_index].parts.get(index) {
+                    let key = part.key.clone();
+                    toggle_part(state, &model_id, &key);
+                }
+                return true;
+            }
+            let row = row_rect(at, 6);
+            let half = (row[2] - 4.0) / 2.0;
+            let only_character = [row[0], row[1], half, row[3]];
+            let all_parts = [row[0] + half + 4.0, row[1], half, row[3]];
+            if inside(only_character, mouse) {
+                set_model_parts(state, &model_id, Vec::new());
+                return true;
+            }
+            if inside(all_parts, mouse) {
+                let keys = state.models[model_index]
+                    .parts
+                    .iter()
+                    .map(|part| part.key.clone())
+                    .collect();
+                set_model_parts(state, &model_id, keys);
+                return true;
+            }
+        }
+        _ => {
+            for slot in 0..7 {
+                if !inside(row_rect(at, slot), mouse) {
+                    continue;
+                }
+                match slot {
+                    0 => {
+                        state.anim_override = None;
+                        state.preview_last = 0;
+                        state.dirty = true;
+                    }
+                    1 => cycle_texture(state),
+                    2 => cycle_model(state),
+                    3 => toggle_setting(state, host, "arms", true),
+                    4 => toggle_setting(state, host, "body", false),
+                    5 => toggle_setting(state, host, "hud", true),
+                    6 => {
+                        CLOSE_REQUIRED.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+        }
+    }
+    true
+}
+
+/// Scroll wheel over the right-hand list pages through actions / parts.
+fn quick_menu_scroll(state: &mut State, at: &Layout, mouse: [f32; 2], wheel: f64) -> bool {
+    if !inside(at.grid(), mouse) {
+        return false;
+    }
+    let forward = wheel < 0.0;
+    let backward = wheel > 0.0;
+    match state.quick_tab {
+        0 => {
+            let selected = state
+                .selected
+                .as_deref()
+                .and_then(|id| state.models.iter().find(|model| model.id == id));
+            let pages = page_count(animation_entries(selected).len(), 7);
+            if backward && state.action_page > 0 {
+                state.action_page -= 1;
+            } else if forward && state.action_page + 1 < pages {
+                state.action_page += 1;
+            }
+        }
+        1 => {
+            let part_count = state
+                .selected
+                .as_deref()
+                .and_then(|id| state.models.iter().find(|model| model.id == id))
+                .map(|entry| entry.parts.len())
+                .unwrap_or(0);
+            let pages = page_count(part_count, 6);
+            if backward && state.part_page > 0 {
+                state.part_page -= 1;
+            } else if forward && state.part_page + 1 < pages {
+                state.part_page += 1;
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 /// One 16x16 icon from the mod's icon sheet; false when no atlas has it, so
@@ -1291,8 +1908,30 @@ fn cycle_texture(state: &mut State) {
         state.settings.insert("enabled".to_owned(), true);
         state.anim_override = None;
         state.texture_index = (state.texture_index + 1) % count;
+        state.preview_last = 0;
         state.dirty = true;
     }
+}
+
+/// Switches to the next loaded model (wrapping around), used by the quick
+/// menu's special-interaction page.
+fn cycle_model(state: &mut State) {
+    if state.models.is_empty() {
+        return;
+    }
+    let next = match state
+        .selected
+        .as_deref()
+        .and_then(|id| state.models.iter().position(|model| model.id == id))
+    {
+        Some(index) => (index + 1) % state.models.len(),
+        None => 0,
+    };
+    let id = state.models[next].id.clone();
+    select_model(state, &id);
+    state.preview_last = 0;
+    state.action_page = 0;
+    state.part_page = 0;
 }
 
 /// Word-wraps `text` to lines no wider than `limit` GUI pixels, at most
@@ -1339,6 +1978,9 @@ impl Hooks for Ysm {
         let _ = registrar.register_key_mapping(
             KeyRegistration::new(KEY_MENU, "key.keyboard.y").label("玩家模型界面"),
         );
+        let _ = registrar.register_key_mapping(
+            KeyRegistration::new(KEY_ACTION, "key.keyboard.z").label("快捷菜单（长按）"),
+        );
         let _ = registrar.register_setting(
             SettingSpec::toggle("enabled", "启用玩家模型", true)
                 .tooltip("关闭后恢复原版玩家外观，不卸载模组。"),
@@ -1375,7 +2017,7 @@ impl Hooks for Ysm {
                 free_textures(host, &active);
             }
             ensure_preview_uploaded(host);
-            if with_state(|state| state.tab == 0) {
+            if with_state(|state| !state.quick_menu && state.tab == 0) {
                 ensure_card_previews(host);
             }
         } else {
@@ -1383,7 +2025,12 @@ impl Hooks for Ysm {
                 let _ = host.free_dynamic_texture(&Identifier::parse("ysm:preview/selected").unwrap());
             }
             release_card_previews(host);
-            with_state(|state| state.preview_last = 0);
+            with_state(|state| {
+                state.quick_menu = false;
+                state.preview_last = 0;
+                state.z_hold_start = None;
+                state.z_hold_fired = false;
+            });
         }
         // Two-pool cache sweep, bounded to one small batch every 10 seconds.
         if now.saturating_sub(with_state(|state| state.last_cache_sweep)) >= 10_000 {
@@ -1407,8 +2054,36 @@ impl Hooks for Ysm {
             if host.mod_screen() == Some(MOD) {
                 host.mod_screen_close(MOD);
             } else {
+                with_state(|state| state.quick_menu = false);
                 let _ = host.mod_screen_open(MOD);
             }
+        }
+        // Hold Z for 450 ms to open the compact action / parts / interaction
+        // menu. Short presses do nothing; repeated triggers need a new hold.
+        let _ = host.consume_click(MOD, KEY_ACTION);
+        let action_down = host.playing() && host.is_down(MOD, KEY_ACTION);
+        if action_down {
+            let fire = with_state(|state| {
+                let start = *state.z_hold_start.get_or_insert(now);
+                if !state.z_hold_fired && now.saturating_sub(start) >= LONG_PRESS_MS {
+                    state.z_hold_fired = true;
+                    state.quick_menu = true;
+                    state.quick_tab = 0;
+                    state.action_page = 0;
+                    state.part_page = 0;
+                    true
+                } else {
+                    false
+                }
+            });
+            if fire {
+                let _ = host.mod_screen_open(MOD);
+            }
+        } else {
+            with_state(|state| {
+                state.z_hold_start = None;
+                state.z_hold_fired = false;
+            });
         }
         // First tick: initial selection scan, still cheap. Pop one queued model
         // under the lock, then run the heavy decode with the lock released: an
@@ -1428,6 +2103,7 @@ impl Hooks for Ysm {
                 state.texture_index = if prefs.legacy_texture { 0 } else { prefs.texture };
                 state.stars = prefs.stars;
                 state.settings = prefs.settings;
+                state.parts_enabled = prefs.parts_enabled;
                 state.anim_override = prefs.anim_override;
                 signature::set_strict(
                     state.settings.get("strict_signature").copied().unwrap_or(false),
@@ -1677,6 +2353,10 @@ impl Hooks for Ysm {
         let sprite = active.sprite.clone();
         let mirror = active.mirror.clone();
         let entry = &state.models[index];
+        let mut hidden = hidden_part_roots(state, entry);
+        if event.who.local && host.camera_type().is_first_person() {
+            hidden.extend(render::find_bones(&entry.geo, &["allhead"]));
+        }
         let memory = state.anims.entry(player.id).or_default();
         if memory.physics.is_empty() && !entry.physics.is_empty() {
             memory.physics = entry.physics.clone();
@@ -1710,11 +2390,6 @@ impl Hooks for Ysm {
                 state.pose_history.remove(0);
             }
         }
-        let hidden = if event.who.local && host.camera_type().is_first_person() {
-            render::find_bones(&entry.geo, &["allhead"])
-        } else {
-            Vec::new()
-        };
         let cues = if hidden.is_empty() {
             render::draw(
                 &entry.geo,
@@ -1783,6 +2458,10 @@ impl Hooks for Ysm {
         let draw = &mut *event.draw;
         let at = layout(width, height);
         let areas = rects(&at);
+        if state.quick_menu {
+            draw_quick_menu(draw, host, state, &at, mouse);
+            return;
+        }
         let show_id = pref_bool(state, host, "show_id", false);
 
         // Page clamp and the widget group (search, previous/next page).
@@ -2081,12 +2760,28 @@ impl Hooks for Ysm {
             );
         } else {
             draw_tab_content(draw, host, state, &at, mouse);
+            if state.tab == 2 {
+                let selected = state
+                    .selected
+                    .as_deref()
+                    .and_then(|id| state.models.iter().find(|model| model.id == id));
+                let pages = page_count(animation_entries(selected).len(), 7);
+                let page = state.action_page.min(pages - 1);
+                draw_pager(draw, &at, page, pages, mouse, areas.prev, areas.next);
+            }
         }
         if let Some(status) = state.import_status.as_deref() {
             draw.text(
                 status,
                 [at.x + 170.0 * UI_SCALE, at.y + 298.0 * UI_SCALE],
                 GRAY,
+                false,
+            );
+        } else if state.tab == 2 {
+            draw.text(
+                "长按 Z 打开快捷菜单（动作 / 部件 / 交互）",
+                [at.x + 170.0 * UI_SCALE, at.y + 298.0 * UI_SCALE],
+                DEBUG_GRAY,
                 false,
             );
         }
@@ -2103,6 +2798,19 @@ impl Hooks for Ysm {
         let mouse = event.screen.mouse;
         let button = event.button;
         let screen_rect = event.screen.rect;
+        let at = layout(screen_rect[2], screen_rect[3]);
+        let quick = with_state(|state| state.quick_menu);
+        if quick {
+            if !inside(at.panel(), mouse) {
+                return Flow::Continue;
+            }
+            if button == 0 {
+                with_state(|state| {
+                    quick_menu_click(state, host, &at, mouse);
+                });
+            }
+            return Flow::Cancel;
+        }
         let mut do_import = false;
         let consumed = with_state(|state| {
             let at = layout(screen_rect[2], screen_rect[3]);
@@ -2183,19 +2891,27 @@ impl Hooks for Ysm {
                             .selected
                             .as_deref()
                             .and_then(|id| state.models.iter().find(|m| m.id == id));
-                        let mut names: Vec<&str> = entry
-                            .map(|e| e.anims.animations.keys().map(String::as_str).collect())
-                            .unwrap_or_default();
-                        names.sort();
-                        let mut rows = vec![String::new()];
-                        rows.extend(names.into_iter().take(7).map(str::to_owned));
-                        for (index, name) in rows.iter().enumerate() {
-                            if inside(row_rect(&at, index), mouse) {
-                                state.anim_override = if name.is_empty() {
-                                    None
-                                } else {
-                                    Some(name.clone())
+                        let rows = animation_entries(entry);
+                        let pages = page_count(rows.len(), 7);
+                        let page = state.action_page.min(pages - 1);
+                        if inside(areas.prev, mouse) {
+                            if page > 0 {
+                                state.action_page = page - 1;
+                            }
+                        } else if inside(areas.next, mouse) {
+                            if page + 1 < pages {
+                                state.action_page = page + 1;
+                            }
+                        } else {
+                            for slot in 0..7 {
+                                if !inside(row_rect(&at, slot), mouse) {
+                                    continue;
+                                }
+                                let Some(row) = rows.get(page * 7 + slot) else {
+                                    break;
                                 };
+                                state.anim_override = row.clone();
+                                state.preview_last = 0;
                                 state.dirty = true;
                                 break;
                             }
@@ -2266,6 +2982,9 @@ impl Hooks for Ysm {
         if host.mod_screen() != Some(MOD) || event.screen.id != "mod" {
             return Flow::Continue;
         }
+        if with_state(|state| state.quick_menu) {
+            return Flow::Cancel;
+        }
         let handled = with_state(|state| {
             state
                 .widgets
@@ -2287,6 +3006,9 @@ impl Hooks for Ysm {
     ) -> Flow {
         if host.mod_screen() != Some(MOD) || event.screen.id != "mod" {
             return Flow::Continue;
+        }
+        if with_state(|state| state.quick_menu) {
+            return Flow::Cancel;
         }
         let handled = with_state(|state| {
             state
@@ -2317,16 +3039,43 @@ impl Hooks for Ysm {
         }
         let mouse = event.screen.mouse;
         let screen_rect = event.screen.rect;
+        let at = layout(screen_rect[2], screen_rect[3]);
+        let quick = with_state(|state| state.quick_menu);
+        if quick {
+            let consumed =
+                with_state(|state| quick_menu_scroll(state, &at, mouse, event.scroll[1]));
+            return if consumed {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            };
+        }
         let consumed = with_state(|state| {
-            let at = layout(screen_rect[2], screen_rect[3]);
             if !inside(at.grid(), mouse) {
                 return false;
             }
-            let pages = max_page(filtered(state).len()) + 1;
-            if event.scroll[1] > 0.0 && state.page > 0 {
-                state.page -= 1;
-            } else if event.scroll[1] < 0.0 && state.page + 1 < pages {
-                state.page += 1;
+            match state.tab {
+                0 => {
+                    let pages = max_page(filtered(state).len()) + 1;
+                    if event.scroll[1] > 0.0 && state.page > 0 {
+                        state.page -= 1;
+                    } else if event.scroll[1] < 0.0 && state.page + 1 < pages {
+                        state.page += 1;
+                    }
+                }
+                2 => {
+                    let selected = state
+                        .selected
+                        .as_deref()
+                        .and_then(|id| state.models.iter().find(|model| model.id == id));
+                    let pages = page_count(animation_entries(selected).len(), 7);
+                    if event.scroll[1] > 0.0 && state.action_page > 0 {
+                        state.action_page -= 1;
+                    } else if event.scroll[1] < 0.0 && state.action_page + 1 < pages {
+                        state.action_page += 1;
+                    }
+                }
+                _ => {}
             }
             true
         });
@@ -2344,6 +3093,15 @@ impl Hooks for Ysm {
     ) -> Flow {
         if host.mod_screen() != Some(MOD) || event.screen.id != "mod" {
             return Flow::Continue;
+        }
+        if with_state(|state| state.quick_menu) {
+            return match event.key {
+                "key.keyboard.escape" | "key.keyboard.y" => {
+                    CLOSE_REQUIRED.store(true, Ordering::Relaxed);
+                    Flow::Cancel
+                }
+                _ => Flow::Continue,
+            };
         }
         let screen_rect = event.screen.rect;
         let mut consumed = false;
@@ -2382,6 +3140,9 @@ impl Hooks for Ysm {
         event: &mut ScreenCharTypedPreEvent<'_>,
     ) -> Flow {
         if host.mod_screen() != Some(MOD) || event.screen.id != "mod" {
+            return Flow::Continue;
+        }
+        if with_state(|state| state.quick_menu) {
             return Flow::Continue;
         }
         let screen_rect = event.screen.rect;

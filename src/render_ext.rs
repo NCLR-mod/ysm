@@ -90,9 +90,17 @@ pub fn background(
     // YSMClientMapper marks the exact bone `Background` and recursively gives
     // its descendants partMask 3; nested bones below the single model root
     // must be found too.
-    let bg = render::find_bones(&entry.geo, &["background"]);
+    let mut bg = render::find_bones(&entry.geo, &["background"]);
     if bg.is_empty() {
         return;
+    }
+    let hidden = crate::hidden_part_roots(state, entry);
+    if !hidden.is_empty() {
+        let blocked = render::subtree_mask(&entry.geo, &hidden);
+        bg.retain(|&index| !blocked.get(index).copied().unwrap_or(false));
+        if bg.is_empty() {
+            return;
+        }
     }
     let pose = player_pose(host, state);
     let now = host.millis() as f64;
