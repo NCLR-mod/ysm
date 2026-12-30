@@ -69,6 +69,14 @@ struct ActiveTextures {
     mirror: Option<String>,
 }
 
+/// One model-grid thumbnail uploaded as a dynamic texture.
+struct CardPreview {
+    model: String,
+    texture: usize,
+    width: u32,
+    height: u32,
+}
+
 struct State {
     loaded: bool,
     models: Vec<model::ModelEntry>,
@@ -87,6 +95,8 @@ struct State {
     pose_debug: Option<(f64, f32, bool, String, f64)>,
     /// The preview image the GUI atlas holds: (model id, texture index, width, height).
     preview_uploaded: Option<(String, usize, u32, u32)>,
+    /// Static model-grid thumbnails for the visible cards (one slot per card).
+    card_previews: Vec<Option<CardPreview>>,
     /// Recent pose samples, one every 250 ms of rendered frames: (anim, on_ground, walk_speed).
     /// The menu summarizes them, so a walk's data survives until the player can look.
     pose_history: Vec<(String, bool, f32)>,
@@ -130,6 +140,7 @@ impl ysm_commands::CommandState for State {
     fn select_model(&mut self, model: &str, texture: usize) {
         self.selected = Some(model.to_owned());
         self.texture_index = texture;
+        self.settings.insert("enabled".to_owned(), true);
         self.dirty = true;
     }
     fn mark_reload(&mut self) {
@@ -168,6 +179,7 @@ impl Default for State {
             dirty: false,
             pose_debug: None,
             preview_uploaded: None,
+            card_previews: (0..CARDS_VISIBLE).map(|_| None).collect(),
             pose_history: Vec::new(),
             last_pose_log: 0,
             page: 0,
@@ -385,6 +397,146 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
     }
 }
 
+fn card_preview_id(slot: usize) -> String {
+    format!("ysm:preview/card{slot}")
+}
+
+fn release_card_previews(host: &mut dyn ClientHost) {
+    let mut ids = Vec::new();
+    with_state(|state| {
+        for slot in 0..state.card_previews.len() {
+            if state.card_previews[slot].take().is_some() {
+                ids.push(card_preview_id(slot));
+            }
+        }
+    });
+    for id in ids {
+        if let Ok(id) = Identifier::parse(&id) {
+            let _ = host.free_dynamic_texture(&id);
+        }
+    }
+}
+
+/// Rasterises static thumbnails for the visible model cards, at most two per
+/// tick. Cards keep their texture until the page/filter changes or the screen
+/// closes, so the grid never has to redraw every model each frame.
+fn ensure_card_previews(host: &mut dyn ClientHost) {
+    let now = host.millis() as f64;
+    let desired = with_state(|state| -> Vec<(usize, String, usize)> {
+        let mut out = Vec::new();
+        if state.tab != 0 {
+            return out;
+        }
+        let listed = filtered(state);
+        let pages = max_page(listed.len()) + 1;
+        let page = state.page.min(pages - 1);
+        let first = page * CARDS_VISIBLE;
+        for slot in 0..CARDS_VISIBLE {
+            let Some(model_index) = listed.get(first + slot) else {
+                break;
+            };
+            let entry = &state.models[*model_index];
+            if entry.textures.is_empty() {
+                continue;
+            }
+            let texture = if state.selected.as_deref() == Some(entry.id.as_str()) {
+                state.texture_index.min(entry.textures.len() - 1)
+            } else {
+                0
+            };
+            out.push((slot, entry.id.clone(), texture));
+        }
+        out
+    });
+    let mut free_ids = Vec::new();
+    let mut pending = Vec::new();
+    with_state(|state| {
+        for slot in 0..state.card_previews.len() {
+            let wanted = desired.iter().any(|(s, model, texture)| {
+                *s == slot
+                    && state.card_previews[slot]
+                        .as_ref()
+                        .is_some_and(|preview| preview.model == *model && preview.texture == *texture)
+            });
+            if !wanted && state.card_previews[slot].take().is_some() {
+                free_ids.push(card_preview_id(slot));
+            }
+        }
+        for (slot, model, texture) in &desired {
+            if state.card_previews[*slot].is_none() {
+                pending.push((*slot, model.clone(), *texture));
+            }
+        }
+    });
+    for id in free_ids {
+        if let Ok(id) = Identifier::parse(&id) {
+            let _ = host.free_dynamic_texture(&id);
+        }
+    }
+    for (slot, model_id, texture_index) in pending.into_iter().take(2) {
+        let rendered = with_state(|state| -> Option<Vec<u8>> {
+            let index = state.models.iter().position(|model| model.id == model_id)?;
+            {
+                let entry = &mut state.models[index];
+                if texture_index >= entry.textures.len() {
+                    return None;
+                }
+                let texture = &mut entry.textures[texture_index];
+                if texture.rgba.is_none() {
+                    match model::decode_image(&texture.png) {
+                        Ok((width, height, rgba)) => {
+                            texture.width = width;
+                            texture.height = height;
+                            texture.rgba = Some(rgba);
+                        }
+                        Err(error) => {
+                            log::warn!("ysm: decode {model_id} card texture: {error}");
+                            return None;
+                        }
+                    }
+                }
+            }
+            let pose = render_ext::player_pose(&*host, state);
+            let entry = &state.models[index];
+            let texture = &entry.textures[texture_index];
+            let rgba = texture
+                .rgba
+                .as_ref()
+                .map(|rgba| (rgba.as_slice(), texture.width, texture.height));
+            let mut memory = render::AnimMemory::default();
+            let values = render::base_vars(&pose, 0.0);
+            let mut vars = crate::molang::Vars::new(&values);
+            let animation = choose_with_override(entry, &mut memory, &pose, &mut vars, now, None);
+            let mut physics = crate::physics::PhysicsBank::default();
+            Some(preview::render(
+                &entry.geo,
+                &animation,
+                &pose,
+                &mut physics,
+                rgba,
+                CARD_PREVIEW_W,
+                CARD_PREVIEW_H,
+            ))
+        });
+        let Some(pixels) = rendered else { continue; };
+        let id = card_preview_id(slot);
+        let Ok(identifier) = Identifier::parse(&id) else { continue; };
+        match host.create_dynamic_texture(&identifier, CARD_PREVIEW_W, CARD_PREVIEW_H, &pixels) {
+            Ok(()) => {
+                with_state(|state| {
+                    state.card_previews[slot] = Some(CardPreview {
+                        model: model_id,
+                        texture: texture_index,
+                        width: CARD_PREVIEW_W,
+                        height: CARD_PREVIEW_H,
+                    });
+                });
+            }
+            Err(error) => log::warn!("ysm: card preview upload failed: {error}"),
+        }
+    }
+}
+
 fn enabled(state: &State, host: &dyn ClientHost) -> bool {
     pref_bool(state, host, "enabled", true)
 }
@@ -595,24 +747,30 @@ fn start_import(host: &dyn ClientHost) {
 
 /// The whole picker: a 135-wide left strip, a 3-pixel gap and the main area.
 /// Everything below is the original layout scaled down for phone screens.
-const UI_SCALE: f32 = 0.8;
-const PANEL_W: f32 = 420.0 * UI_SCALE;
-const PANEL_H: f32 = 235.0 * UI_SCALE;
-const CARD_W: f32 = 52.0 * UI_SCALE;
-const CARD_H: f32 = 90.0 * UI_SCALE;
-const CARD_STEP_X: f32 = 55.0 * UI_SCALE;
-const CARD_STEP_Y: f32 = 93.0 * UI_SCALE;
+const UI_SCALE: f32 = 0.9;
+const PANEL_W: f32 = 500.0 * UI_SCALE;
+const PANEL_H: f32 = 320.0 * UI_SCALE;
+const CARD_W: f32 = 58.0 * UI_SCALE;
+const CARD_H: f32 = 98.0 * UI_SCALE;
+const CARD_STEP_X: f32 = 62.0 * UI_SCALE;
+const CARD_STEP_Y: f32 = 102.0 * UI_SCALE;
+const CARD_LABEL_H: f32 = 26.0 * UI_SCALE;
 const CARDS_VISIBLE: usize = 10;
+/// Card thumbnail dynamic texture size.
+const CARD_PREVIEW_W: u32 = 96;
+const CARD_PREVIEW_H: u32 = 120;
 
 /// YSM's palette: charcoal panels, cream text and accents, dodger-blue
 /// selection and dark card grey (`PlayerModelScreen`/`FlatColorButton`).
 const OVERLAY: u32 = 0xC0_10_10_14;
 const BG: u32 = 0xFF_22_22_22;
-const CARD_BG: u32 = 0xFF_43_42_42;
-const CARD_SELECTED: u32 = 0xFF_1E_90_FF;
+const CARD_BG: u32 = 0xFF_3C_3B_3B;
+const CARD_LABEL_BG: u32 = 0xFF_4B_4A_4A;
+const CARD_SELECTED: u32 = 0xFF_EE_6A_A8;
 const CREAM: u32 = 0xFF_F3_EF_E0;
-const GRAY: u32 = 0xFF_77_77_77;
-const DEBUG_GRAY: u32 = 0xFF_55_55_55;
+const GRAY: u32 = 0xFF_89_89_89;
+const DEBUG_GRAY: u32 = 0xFF_6E_6E_6E;
+const GAP_BG: u32 = 0xFF_16_16_16;
 
 /// The icon sheet the screen's flat icons come from (the original mod's
 /// `texture/icon.png`, shipped in the mod's assets).
@@ -627,7 +785,7 @@ struct Layout {
 fn layout(width: f32, height: f32) -> Layout {
     Layout {
         x: ((width - PANEL_W) / 2.0).floor().max(2.0),
-        y: ((height - PANEL_H) / 2.0).floor().max(2.0),
+        y: ((height - PANEL_H) / 2.0).floor().max(26.0 * UI_SCALE),
     }
 }
 
@@ -635,25 +793,43 @@ impl Layout {
     /// A model card: 2 rows of 5, 55 apart, from the main area's top left.
     fn card(&self, index: usize) -> [f32; 4] {
         [
-            self.x + 143.0 * UI_SCALE + CARD_STEP_X * (index % 5) as f32,
-            self.y + 28.0 * UI_SCALE + CARD_STEP_Y * (index / 5) as f32,
+            self.x + 175.0 * UI_SCALE + CARD_STEP_X * (index % 5) as f32,
+            self.y + 42.0 * UI_SCALE + CARD_STEP_Y * (index / 5) as f32,
             CARD_W,
             CARD_H,
         ]
     }
 
     fn preview_clip(&self) -> [f32; 4] {
-        [self.x + 5.0 * UI_SCALE, self.y + 29.0 * UI_SCALE, 125.0 * UI_SCALE, 171.0 * UI_SCALE]
+        [self.x + 8.0 * UI_SCALE, self.y + 42.0 * UI_SCALE, 142.0 * UI_SCALE, 180.0 * UI_SCALE]
     }
 
     /// The entity preview's box, as `GuiEntityView` takes it (`[x0, y0, x1, y1]`).
     fn preview_box(&self) -> [f32; 4] {
-        [self.x + 5.0 * UI_SCALE, self.y + 29.0 * UI_SCALE, self.x + 130.0 * UI_SCALE, self.y + 200.0 * UI_SCALE]
+        [self.x + 10.0 * UI_SCALE, self.y + 44.0 * UI_SCALE, self.x + 148.0 * UI_SCALE, self.y + 222.0 * UI_SCALE]
+    }
+
+    /// Destination `[x, y, w, h]` for the rendered preview image, fitted inside
+    /// the preview clip without stretching or overflowing.
+    fn preview_sprite_dst(&self, width: u32, height: u32) -> [f32; 4] {
+        let clip = self.preview_clip();
+        let pad = 6.0 * UI_SCALE;
+        let avail_w = (clip[2] - pad * 2.0).max(1.0);
+        let avail_h = (clip[3] - pad * 2.0).max(1.0);
+        let scale = (avail_w / width as f32).min(avail_h / height as f32);
+        let draw_w = width as f32 * scale;
+        let draw_h = height as f32 * scale;
+        [
+            clip[0] + (clip[2] - draw_w) / 2.0,
+            clip[1] + (clip[3] - draw_h) / 2.0,
+            draw_w,
+            draw_h,
+        ]
     }
 
     /// The scroll/click region of the model grid.
     fn grid(&self) -> [f32; 4] {
-        [self.x + 143.0 * UI_SCALE, self.y + 25.0 * UI_SCALE, 277.0 * UI_SCALE, 187.0 * UI_SCALE]
+        [self.x + 168.0 * UI_SCALE, self.y + 38.0 * UI_SCALE, 322.0 * UI_SCALE, 206.0 * UI_SCALE]
     }
 
     fn panel(&self) -> [f32; 4] {
@@ -662,49 +838,50 @@ impl Layout {
 }
 
 struct Rects {
+    /// "优先显示模型 ID" checkbox above the panel.
+    prefer_id: [f32; 4],
     count: [f32; 4],
     texture: [f32; 4],
     star: [f32; 4],
     star_category: [f32; 4],
     all: [f32; 4],
     import: [f32; 4],
+    actions: [f32; 4],
+    settings: [f32; 4],
+    debug: [f32; 4],
     search: [f32; 4],
     prev: [f32; 4],
     next: [f32; 4],
     vanilla: [f32; 4],
-    /// Bottom tab strip: models, settings, animation roulette, debug.
-    tabs: [[f32; 4]; 4],
 }
 
 fn rects(at: &Layout) -> Rects {
     let (x, y) = (at.x, at.y);
     Rects {
-        count: [x + 5.0 * UI_SCALE, y + 5.0 * UI_SCALE, 20.0 * UI_SCALE, 20.0 * UI_SCALE],
-        texture: [x + 28.0 * UI_SCALE, y + 5.0 * UI_SCALE, 79.0 * UI_SCALE, 20.0 * UI_SCALE],
-        star: [x + 110.0 * UI_SCALE, y + 5.0 * UI_SCALE, 20.0 * UI_SCALE, 20.0 * UI_SCALE],
-        star_category: [x + 288.0 * UI_SCALE, y + 5.0 * UI_SCALE, 24.0 * UI_SCALE, 18.0 * UI_SCALE],
-        all: [x + 316.0 * UI_SCALE, y + 5.0 * UI_SCALE, 24.0 * UI_SCALE, 18.0 * UI_SCALE],
-        import: [x + 344.0 * UI_SCALE, y + 5.0 * UI_SCALE, 24.0 * UI_SCALE, 18.0 * UI_SCALE],
-        search: [x + 144.0 * UI_SCALE, y + 6.0 * UI_SCALE, 140.0 * UI_SCALE, 16.0 * UI_SCALE],
-        prev: [x + 198.0 * UI_SCALE, y + 215.0 * UI_SCALE, 52.0 * UI_SCALE, 14.0 * UI_SCALE],
-        next: [x + 308.0 * UI_SCALE, y + 215.0 * UI_SCALE, 52.0 * UI_SCALE, 14.0 * UI_SCALE],
-        vanilla: [x + 5.0 * UI_SCALE, y + 215.0 * UI_SCALE, 79.0 * UI_SCALE, 14.0 * UI_SCALE],
-        tabs: [
-            [x + 146.0 * UI_SCALE, y + 226.0 * UI_SCALE, 32.0 * UI_SCALE, 14.0 * UI_SCALE],
-            [x + 182.0 * UI_SCALE, y + 226.0 * UI_SCALE, 32.0 * UI_SCALE, 14.0 * UI_SCALE],
-            [x + 218.0 * UI_SCALE, y + 226.0 * UI_SCALE, 32.0 * UI_SCALE, 14.0 * UI_SCALE],
-            [x + 254.0 * UI_SCALE, y + 226.0 * UI_SCALE, 32.0 * UI_SCALE, 14.0 * UI_SCALE],
-        ],
+        prefer_id: [x + 2.0 * UI_SCALE, y - 26.0 * UI_SCALE, 150.0 * UI_SCALE, 22.0 * UI_SCALE],
+        count: [x + 8.0 * UI_SCALE, y + 8.0 * UI_SCALE, 28.0 * UI_SCALE, 26.0 * UI_SCALE],
+        texture: [x + 40.0 * UI_SCALE, y + 8.0 * UI_SCALE, 80.0 * UI_SCALE, 26.0 * UI_SCALE],
+        star: [x + 124.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
+        star_category: [x + 316.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
+        all: [x + 346.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
+        import: [x + 376.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
+        actions: [x + 406.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
+        settings: [x + 436.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
+        debug: [x + 466.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
+        search: [x + 166.0 * UI_SCALE, y + 10.0 * UI_SCALE, 136.0 * UI_SCALE, 22.0 * UI_SCALE],
+        prev: [x + 216.0 * UI_SCALE, y + 258.0 * UI_SCALE, 76.0 * UI_SCALE, 24.0 * UI_SCALE],
+        next: [x + 364.0 * UI_SCALE, y + 258.0 * UI_SCALE, 76.0 * UI_SCALE, 24.0 * UI_SCALE],
+        vanilla: [x + 8.0 * UI_SCALE, y + 274.0 * UI_SCALE, 142.0 * UI_SCALE, 24.0 * UI_SCALE],
     }
 }
 
 /// Rect of row `index` in the right-hand tab content area.
 fn row_rect(at: &Layout, index: usize) -> [f32; 4] {
     [
-        at.x + 143.0 * UI_SCALE,
-        at.y + (28.0 + index as f32 * 24.0) * UI_SCALE,
-        277.0 * UI_SCALE,
-        20.0 * UI_SCALE,
+        at.x + 170.0 * UI_SCALE,
+        at.y + (44.0 + index as f32 * 26.0) * UI_SCALE,
+        320.0 * UI_SCALE,
+        24.0 * UI_SCALE,
     ]
 }
 
@@ -771,13 +948,6 @@ fn draw_tab_content(
     at: &Layout,
     mouse: [f32; 2],
 ) {
-    let content = [
-        at.x + 143.0 * UI_SCALE,
-        at.y + 25.0 * UI_SCALE,
-        277.0 * UI_SCALE,
-        187.0 * UI_SCALE,
-    ];
-    draw.fill(content, BG);
     match state.tab {
         1 => {
             for (index, (key, label)) in SETTING_KEYS.iter().enumerate() {
@@ -817,8 +987,47 @@ fn draw_tab_content(
             for (index, line) in debug_lines(state, host).iter().enumerate() {
                 draw.text(
                     line,
-                    [content[0] + 4.0 * UI_SCALE, content[1] + (6.0 + index as f32 * 14.0) * UI_SCALE],
+                    [
+                        at.x + 172.0 * UI_SCALE,
+                        at.y + (48.0 + index as f32 * 15.0) * UI_SCALE,
+                    ],
                     CREAM,
+                    false,
+                );
+            }
+            if !state.pose_history.is_empty() {
+                let n = state.pose_history.len();
+                let mut anims: Vec<(String, usize)> = Vec::new();
+                let mut ground = 0usize;
+                let mut walk_max = 0.0f32;
+                for (anim, g, walk) in &state.pose_history {
+                    match anims.iter_mut().find(|(a, _)| a == anim) {
+                        Some((_, c)) => *c += 1,
+                        None => anims.push((anim.clone(), 1)),
+                    }
+                    if *g {
+                        ground += 1;
+                    }
+                    if *walk > walk_max {
+                        walk_max = *walk;
+                    }
+                }
+                anims.sort_by(|a, b| b.1.cmp(&a.1));
+                let parts: Vec<String> = anims
+                    .iter()
+                    .map(|(a, c)| format!("{a} {}", c * 100 / n))
+                    .collect();
+                let hist = format!(
+                    "历史({}秒)：{} | 着地 {}% | 最大移动 {:.2}",
+                    n / 4,
+                    parts.join(" "),
+                    ground * 100 / n,
+                    walk_max,
+                );
+                draw.text(
+                    &hist,
+                    [at.x + 172.0 * UI_SCALE, at.y + 232.0 * UI_SCALE],
+                    DEBUG_GRAY,
                     false,
                 );
             }
@@ -876,13 +1085,13 @@ fn icon(draw: &mut dyn mod_api::DrawContext, dst: [f32; 4], uv: (f32, f32)) -> b
         .any(|name| draw.sprite(name, src, dst, None))
 }
 
-/// The 1-px cream hover border of a card or icon button.
-fn cream_border(draw: &mut dyn mod_api::DrawContext, rect: [f32; 4]) {
+/// A solid border of the given thickness inside `rect`.
+fn draw_border(draw: &mut dyn mod_api::DrawContext, rect: [f32; 4], color: u32, thickness: f32) {
     let [x, y, w, h] = rect;
-    draw.fill([x, y + 1.0, 1.0, h - 2.0], CREAM);
-    draw.fill([x, y, w, 1.0], CREAM);
-    draw.fill([x + w - 1.0, y + 1.0, 1.0, h - 2.0], CREAM);
-    draw.fill([x, y + h - 1.0, w, 1.0], CREAM);
+    draw.fill([x, y, w, thickness], color);
+    draw.fill([x, y + h - thickness, w, thickness], color);
+    draw.fill([x, y + thickness, thickness, h - thickness * 2.0], color);
+    draw.fill([x + w - thickness, y + thickness, thickness, h - thickness * 2.0], color);
 }
 
 fn ensure_widgets<'a>(
@@ -902,8 +1111,8 @@ fn ensure_widgets<'a>(
         field.message = "搜索模型".to_owned();
         field.text_color = CREAM;
         let search = group.add_text_field(field);
-        let prev = group.add_button(Button::new(areas.prev, Text::literal("<")));
-        let next = group.add_button(Button::new(areas.next, Text::literal(">")));
+        let prev = group.add_button(Button::new(areas.prev, Text::literal("前一页")));
+        let next = group.add_button(Button::new(areas.next, Text::literal("后一页")));
         state.widgets = Some(ScreenWidgets {
             group,
             search,
@@ -958,11 +1167,14 @@ fn toggle_star(state: &mut State, id: &str) {
 }
 
 fn select_model(state: &mut State, id: &str) {
+    // Picking a model is an explicit request to use it; if rendering was
+    // switched off in the settings tab, turn it back on so the click works.
+    state.settings.insert("enabled".to_owned(), true);
     if state.selected.as_deref() != Some(id) {
         state.selected = Some(id.to_owned());
         state.texture_index = 0;
-        state.dirty = true;
     }
+    state.dirty = true;
 }
 
 /// Cycles the selected model's texture (the left strip's texture buttons).
@@ -973,6 +1185,7 @@ fn cycle_texture(state: &mut State) {
         .and_then(|id| state.models.iter().find(|model| &model.id == id))
         .map_or(0, |model| model.textures.len());
     if count > 0 {
+        state.settings.insert("enabled".to_owned(), true);
         state.texture_index = (state.texture_index + 1) % count;
         state.dirty = true;
     }
@@ -1050,8 +1263,14 @@ impl Hooks for Ysm {
         }
         if host.mod_screen() == Some(MOD) {
             ensure_preview_uploaded(host);
-        } else if with_state(|state| state.preview_uploaded.take().is_some()) {
-            let _ = host.free_dynamic_texture(&Identifier::parse("ysm:preview/selected").unwrap());
+            if with_state(|state| state.tab == 0) {
+                ensure_card_previews(host);
+            }
+        } else {
+            if with_state(|state| state.preview_uploaded.take().is_some()) {
+                let _ = host.free_dynamic_texture(&Identifier::parse("ysm:preview/selected").unwrap());
+            }
+            release_card_previews(host);
         }
         // Two-pool cache sweep, bounded to one small batch every 10 seconds.
         if now.saturating_sub(with_state(|state| state.last_cache_sweep)) >= 10_000 {
@@ -1066,6 +1285,7 @@ impl Hooks for Ysm {
                 if state.models.iter().any(|m| m.id == model) {
                     state.selected = Some(model.clone());
                     state.texture_index = texture;
+                    state.settings.insert("enabled".to_owned(), true);
                     state.dirty = true;
                 }
             });
@@ -1386,8 +1606,9 @@ impl Hooks for Ysm {
         let draw = &mut *event.draw;
         let at = layout(width, height);
         let areas = rects(&at);
+        let show_id = pref_bool(state, host, "show_id", false);
 
-        // Page clamp and the widget group (the search field, the page buttons).
+        // Page clamp and the widget group (search, previous/next page).
         let listed = filtered(state);
         let pages = max_page(listed.len()) + 1;
         if state.page >= pages {
@@ -1403,18 +1624,49 @@ impl Hooks for Ysm {
             }
             if let Some(field) = widgets.group.text_field_mut(widgets.search) {
                 field.suggestion = if field.value().is_empty() {
-                    Some("按名称搜索".to_owned())
+                    Some("搜索模型...".to_owned())
                 } else {
                     None
                 };
             }
         }
 
-        // The two charcoal panels with the 3-pixel gap, and the divider.
+        // The original YSM picker: two charcoal panels separated by a dark gap.
         draw.fill([0.0, 0.0, width, height], OVERLAY);
-        draw.fill([at.x, at.y, 135.0 * UI_SCALE, PANEL_H], BG);
-        draw.fill([at.x + 138.0 * UI_SCALE, at.y, PANEL_W - 138.0 * UI_SCALE, PANEL_H], BG);
-        draw.fill([at.x + 351.0 * UI_SCALE, at.y + 7.0 * UI_SCALE, 1.0, 14.0 * UI_SCALE], CREAM);
+        draw.fill([at.x, at.y, PANEL_W, PANEL_H], GAP_BG);
+        draw.fill([at.x, at.y, 158.0 * UI_SCALE, PANEL_H], BG);
+        draw.fill(
+            [at.x + 164.0 * UI_SCALE, at.y, PANEL_W - 164.0 * UI_SCALE, PANEL_H],
+            BG,
+        );
+
+        // Checkbox above the panel, as in Yes Steve Model's model picker.
+        let check_box = [
+            areas.prefer_id[0] + 2.0 * UI_SCALE,
+            areas.prefer_id[1] + (areas.prefer_id[3] - 13.0 * UI_SCALE) / 2.0,
+            13.0 * UI_SCALE,
+            13.0 * UI_SCALE,
+        ];
+        draw.fill(check_box, if show_id { CARD_SELECTED } else { CARD_BG });
+        if show_id {
+            // Tiny pixel tick so it works with the game's bitmap font.
+            let u = check_box[2] / 13.0;
+            draw.fill([check_box[0] + 3.0 * u, check_box[1] + 6.0 * u, 2.0 * u, 2.0 * u], CREAM);
+            draw.fill([check_box[0] + 5.0 * u, check_box[1] + 8.0 * u, 2.0 * u, 2.0 * u], CREAM);
+            draw.fill([check_box[0] + 7.0 * u, check_box[1] + 5.0 * u, 2.0 * u, 2.0 * u], CREAM);
+            draw.fill([check_box[0] + 9.0 * u, check_box[1] + 3.0 * u, 2.0 * u, 2.0 * u], CREAM);
+        } else {
+            draw_border(draw, check_box, GRAY, 1.0);
+        }
+        draw.text(
+            "优先显示模型 ID",
+            [
+                check_box[0] + check_box[2] + 4.0 * UI_SCALE,
+                areas.prefer_id[1] + (areas.prefer_id[3] - 8.0) / 2.0,
+            ],
+            CREAM,
+            false,
+        );
 
         // Left strip, top row: texture count, texture switcher, star.
         let selected_entry = state
@@ -1425,43 +1677,24 @@ impl Hooks for Ysm {
             .map(|entry| entry.textures.len().to_string())
             .unwrap_or_default();
         flat_button(draw, areas.count, &count_label, inside(areas.count, mouse), false);
-        flat_button(draw, areas.texture, "", inside(areas.texture, mouse), false);
-        if !icon(
-            draw,
-            [
-                areas.texture[0] + (areas.texture[2] - 16.0 * UI_SCALE) / 2.0,
-                areas.texture[1] + 2.0 * UI_SCALE,
-                16.0 * UI_SCALE,
-                16.0 * UI_SCALE,
-            ],
-            (32.0, 16.0),
-        ) {
-            let label = selected_entry
-                .and_then(|entry| entry.textures.get(state.texture_index))
-                .map(|texture| texture.name.clone())
-                .unwrap_or_else(|| "贴图".to_owned());
-            draw.text(&label, [areas.texture[0] + 6.0 * UI_SCALE, areas.texture[1] + 6.0 * UI_SCALE], CREAM, false);
-        }
+        let texture_label = selected_entry
+            .and_then(|entry| entry.textures.get(state.texture_index))
+            .map(|texture| texture.name.clone())
+            .unwrap_or_else(|| "贴图".to_owned());
+        flat_button(draw, areas.texture, &texture_label, inside(areas.texture, mouse), false);
         let starred = state
             .selected
             .as_deref()
             .is_some_and(|id| state.stars.iter().any(|star| star == id));
-        flat_button(draw, areas.star, "", inside(areas.star, mouse), false);
-        if !icon(
+        flat_button(
             draw,
-            [areas.star[0] + 2.0 * UI_SCALE, areas.star[1] + 2.0 * UI_SCALE, 16.0 * UI_SCALE, 16.0 * UI_SCALE],
-            if starred { (16.0, 0.0) } else { (0.0, 0.0) },
-        ) {
-            draw.text(
-                if starred { "★" } else { "☆" },
-                [areas.star[0] + 7.0 * UI_SCALE, areas.star[1] + 6.0 * UI_SCALE],
-                CREAM,
-                false,
-            );
-        }
+            areas.star,
+            if starred { "已藏" } else { "藏" },
+            inside(areas.star, mouse),
+            false,
+        );
 
-        // The preview: the software-rasterized model texture when one is up
-        // for the current selection, the vanilla entity as the fallback.
+        // Preview: the animated software render, or the vanilla player entity.
         let _ = draw.push_clip(at.preview_clip());
         let preview = state
             .preview_uploaded
@@ -1472,15 +1705,25 @@ impl Hooks for Ysm {
                 draw.sprite(
                     PREVIEW_ID,
                     [0.0, 0.0, width as f32, height as f32],
-                    at.preview_box(),
+                    at.preview_sprite_dst(width, height),
                     None,
                 );
             }
             None => {
-                if let Some(player) = host.local_player() {
+                if selected_entry.is_some() && !enabled(state, host) {
+                    let box_rect = at.preview_box();
+                    let line1 = "模型渲染已关闭";
+                    let line2 = "到“设置”页打开启用开关";
+                    let w1 = draw.text_width(line1);
+                    let w2 = draw.text_width(line2);
+                    let cx = (box_rect[0] + box_rect[2]) / 2.0;
+                    let cy = (box_rect[1] + box_rect[3]) / 2.0;
+                    draw.text(line1, [cx - w1 / 2.0, cy - 10.0], GRAY, false);
+                    draw.text(line2, [cx - w2 / 2.0, cy + 2.0], DEBUG_GRAY, false);
+                } else if let Some(player) = host.local_player() {
                     let view = GuiEntityView::new(
                         at.preview_box(),
-                        70.0 * UI_SCALE,
+                        74.0 * UI_SCALE,
                         0.0625 * UI_SCALE,
                         GuiEntityLook::At(mouse),
                     );
@@ -1490,21 +1733,28 @@ impl Hooks for Ysm {
         }
         let _ = draw.pop_clip();
 
-        // The model's name under the preview, centred and wrapped at 125 px.
+        // Model name, version and the vanilla-skin button under the preview.
         if let Some(entry) = selected_entry {
-            let lines = wrap_lines(draw, &entry.display, 125.0 * UI_SCALE, 2);
-            let mut line_y = at.y + 205.0 * UI_SCALE;
+            let name = if show_id { entry.id.as_str() } else { entry.display.as_str() };
+            let lines = wrap_lines(draw, name, 140.0 * UI_SCALE, 2);
+            let mut line_y = at.y + 230.0 * UI_SCALE;
             for line in &lines {
                 let line_width = draw.text_width(line);
                 draw.text(
                     line,
-                    [at.x + (135.0 * UI_SCALE - line_width) / 2.0, line_y],
+                    [at.x + (158.0 * UI_SCALE - line_width) / 2.0, line_y],
                     CREAM,
                     false,
                 );
-                line_y += 10.0 * UI_SCALE;
+                line_y += 11.0 * UI_SCALE;
             }
         }
+        draw.text(
+            &format!("ysm {}", env!("CARGO_PKG_VERSION")),
+            [at.x + 10.0 * UI_SCALE, at.y + 254.0 * UI_SCALE],
+            DEBUG_GRAY,
+            false,
+        );
         flat_button(
             draw,
             areas.vanilla,
@@ -1513,57 +1763,47 @@ impl Hooks for Ysm {
             state.selected.is_none(),
         );
 
-        // Category and import icons on the main area's top right.
-        flat_button(draw, areas.all, "", inside(areas.all, mouse), !state.star_only);
-        if !icon(draw, [areas.all[0] + 1.0 * UI_SCALE, areas.all[1] + 1.0 * UI_SCALE, 16.0 * UI_SCALE, 16.0 * UI_SCALE], (32.0, 0.0)) {
-            let label = "全部";
-            let width = draw.text_width(label);
-            draw.text(
-                label,
-                [areas.all[0] + (areas.all[2] - width) / 2.0, areas.all[1] + (areas.all[3] - 8.0) / 2.0],
-                CREAM,
-                false,
-            );
-        }
+        // Top toolbar: categories, import, actions, settings, debug.
         flat_button(
             draw,
             areas.star_category,
-            "",
+            "收藏",
             inside(areas.star_category, mouse),
-            state.star_only,
+            state.tab == 0 && state.star_only,
         );
-        if !icon(
+        flat_button(
             draw,
-            [areas.star_category[0] + 1.0 * UI_SCALE, areas.star_category[1] + 1.0 * UI_SCALE, 16.0 * UI_SCALE, 16.0 * UI_SCALE],
-            (0.0, 0.0),
-        ) {
-            let label = "收藏";
-            let width = draw.text_width(label);
-            draw.text(
-                label,
-                [areas.star_category[0] + (areas.star_category[2] - width) / 2.0, areas.star_category[1] + (areas.star_category[3] - 8.0) / 2.0],
-                CREAM,
-                false,
-            );
-        }
-        flat_button(draw, areas.import, "", inside(areas.import, mouse), false);
-        if !icon(
+            areas.all,
+            "模型",
+            inside(areas.all, mouse),
+            state.tab == 0 && !state.star_only,
+        );
+        flat_button(draw, areas.import, "导入", inside(areas.import, mouse), false);
+        flat_button(
             draw,
-            [areas.import[0] + 1.0 * UI_SCALE, areas.import[1] + 1.0 * UI_SCALE, 16.0 * UI_SCALE, 16.0 * UI_SCALE],
-            (80.0, 0.0),
-        ) {
-            let label = "导入";
-            let width = draw.text_width(label);
-            draw.text(
-                label,
-                [areas.import[0] + (areas.import[2] - width) / 2.0, areas.import[1] + (areas.import[3] - 8.0) / 2.0],
-                CREAM,
-                false,
-            );
-        }
+            areas.actions,
+            "动作",
+            inside(areas.actions, mouse),
+            state.tab == 2,
+        );
+        flat_button(
+            draw,
+            areas.settings,
+            "设置",
+            inside(areas.settings, mouse),
+            state.tab == 1,
+        );
+        flat_button(
+            draw,
+            areas.debug,
+            "调试",
+            inside(areas.debug, mouse),
+            state.tab == 3,
+        );
 
         if state.tab == 0 {
-            // The model cards: 2 rows of 5, dark blocks with a cream hover border.
+            // Model cards: thumbnail on top, name strip at the bottom and a
+            // pink border on the selected model, matching the original UI.
             let first = state.page * CARDS_VISIBLE;
             for index in 0..CARDS_VISIBLE {
                 let Some(model_index) = listed.get(first + index) else {
@@ -1572,105 +1812,106 @@ impl Hooks for Ysm {
                 let entry = &state.models[*model_index];
                 let rect = at.card(index);
                 let is_selected = state.selected.as_deref() == Some(entry.id.as_str());
-                draw.fill(rect, if is_selected { CARD_SELECTED } else { CARD_BG });
-                if inside(rect, mouse) {
-                    cream_border(draw, rect);
-                }
-                let lines = wrap_lines(draw, &entry.display, 45.0 * UI_SCALE, 2);
-                if lines.len() > 1 {
-                    for (row, line) in lines.iter().enumerate() {
+                draw.fill(rect, CARD_BG);
+                let label_y = rect[1] + rect[3] - CARD_LABEL_H;
+                let image_rect = [
+                    rect[0] + 2.0,
+                    rect[1] + 2.0,
+                    rect[2] - 4.0,
+                    rect[3] - CARD_LABEL_H - 4.0,
+                ];
+                let preview = state
+                    .card_previews
+                    .get(index)
+                    .and_then(|preview| preview.as_ref())
+                    .filter(|preview| preview.model == entry.id);
+                if let Some(preview) = preview {
+                    draw.sprite(
+                        &card_preview_id(index),
+                        [0.0, 0.0, preview.width as f32, preview.height as f32],
+                        image_rect,
+                        None,
+                    );
+                } else {
+                    let name = if show_id { entry.id.as_str() } else { entry.display.as_str() };
+                    let lines = wrap_lines(draw, name, rect[2] - 8.0, 3);
+                    let total_height = lines.len() as f32 * 10.0;
+                    let mut line_y = rect[1] + (rect[3] - CARD_LABEL_H - total_height) / 2.0;
+                    for line in &lines {
                         let line_width = draw.text_width(line);
                         draw.text(
                             line,
-                            [rect[0] + (rect[2] - line_width) / 2.0, rect[1] + rect[3] - 19.0 * UI_SCALE + row as f32 * 9.0 * UI_SCALE],
+                            [rect[0] + (rect[2] - line_width) / 2.0, line_y],
+                            DEBUG_GRAY,
+                            false,
+                        );
+                        line_y += 10.0;
+                    }
+                }
+                draw.fill(
+                    [rect[0] + 1.0, label_y, rect[2] - 2.0, CARD_LABEL_H - 1.0],
+                    CARD_LABEL_BG,
+                );
+                let name = if show_id { entry.id.as_str() } else { entry.display.as_str() };
+                let lines = wrap_lines(draw, name, rect[2] - 8.0, 2);
+                if lines.len() > 1 {
+                    let line_height = 9.5;
+                    let total_height = line_height * lines.len() as f32;
+                    let mut line_y = label_y + (CARD_LABEL_H - total_height) / 2.0 - 1.0;
+                    for line in &lines {
+                        let line_width = draw.text_width(line);
+                        draw.text(
+                            line,
+                            [rect[0] + (rect[2] - line_width) / 2.0, line_y],
                             CREAM,
                             false,
                         );
+                        line_y += line_height;
                     }
                 } else {
                     let line_width = draw.text_width(&lines[0]);
                     draw.text(
                         &lines[0],
-                        [rect[0] + (rect[2] - line_width) / 2.0, rect[1] + rect[3] - 15.0 * UI_SCALE],
+                        [
+                            rect[0] + (rect[2] - line_width) / 2.0,
+                            label_y + (CARD_LABEL_H - 8.0) / 2.0,
+                        ],
                         CREAM,
                         false,
                     );
                 }
+                if is_selected {
+                    draw_border(draw, rect, CARD_SELECTED, 1.5);
+                } else if inside(rect, mouse) {
+                    draw_border(draw, rect, CREAM, 1.0);
+                }
             }
 
-            // The search field and page buttons (vanilla widgets).
+            // Search field and the previous/next page widgets.
             if let Some(widgets) = state.widgets.as_mut() {
                 let _ = widgets.group.draw(draw, host, mouse);
             }
+            let info = format!("{}/{}", state.page + 1, pages);
+            let info_width = draw.text_width(&info);
+            draw.text(
+                &info,
+                [
+                    at.x + 328.0 * UI_SCALE - info_width / 2.0,
+                    at.y + 266.0 * UI_SCALE,
+                ],
+                CREAM,
+                false,
+            );
         } else {
             draw_tab_content(draw, host, state, &at, mouse);
         }
-
-        // Page info and the debug line.
-        let info = format!("{}/{}", state.page + 1, pages);
-        let info_width = draw.text_width(&info);
-        draw.text(
-            &info,
-            [at.x + 138.0 * UI_SCALE + 139.5 * UI_SCALE - info_width / 2.0, at.y + 217.0 * UI_SCALE],
-            CREAM,
-            false,
-        );
-        let version = env!("CARGO_PKG_VERSION");
-        let debug = match state.pose_debug.as_ref() {
-            Some((age, walk, ground, anim, tick)) => format!(
-                "ysm {version} | 时长={age:.1} 移动={walk:.2} 着地={} 动作={anim} 进度={tick:.1}",
-                if *ground { "是" } else { "否" }
-            ),
-            None => format!("ysm {version}（等待角色姿态数据）"),
-        };
-        let bottom_line: &str = if state.tab == 0 {
-            "左键选模型 · 左下“原版”恢复原版皮肤 · 右键换贴图 · 顶部“导入” · 按 Y 关闭"
-        } else {
-            &debug
-        };
-        draw.text(bottom_line, [at.x + 2.0 * UI_SCALE, at.y + 226.0 * UI_SCALE], DEBUG_GRAY, false);
-        // One line of the recent 16 s of pose samples, so a walk's data is
-        // readable after the fact: the player cannot watch numbers while moving.
-        if state.tab == 3 && !state.pose_history.is_empty() {
-            let n = state.pose_history.len();
-            let mut anims: Vec<(String, usize)> = Vec::new();
-            let mut ground = 0usize;
-            let mut walk_max = 0.0f32;
-            for (anim, g, walk) in &state.pose_history {
-                match anims.iter_mut().find(|(a, _)| a == anim) {
-                    Some((_, c)) => *c += 1,
-                    None => anims.push((anim.clone(), 1)),
-                }
-                if *g {
-                    ground += 1;
-                }
-                if *walk > walk_max {
-                    walk_max = *walk;
-                }
-            }
-            anims.sort_by(|a, b| b.1.cmp(&a.1));
-            let parts: Vec<String> = anims
-                .iter()
-                .map(|(a, c)| format!("{a} {}", c * 100 / n))
-                .collect();
-            let hist = format!(
-                "历史({}秒)：{} | 着地 {}% | 最大移动 {:.2}",
-                n / 4,
-                parts.join(" "),
-                ground * 100 / n,
-                walk_max,
-            );
-            draw.text(&hist, [at.x + 2.0 * UI_SCALE, at.y + 216.0 * UI_SCALE], DEBUG_GRAY, false);
-        }
         if let Some(status) = state.import_status.as_deref() {
-            // Inside the panel's bottom-right: below the panel it falls off short
-            // windows, and then nobody can read the actual error.
-            draw.text(status, [at.x + 143.0 * UI_SCALE, at.y + 180.0 * UI_SCALE], GRAY, false);
-        }
-        // Bottom tab strip: models, settings, animation roulette, debug.
-        for (index, label) in ["模型", "设置", "动作", "调试"].iter().enumerate() {
-            let rect = areas.tabs[index];
-            flat_button(draw, rect, label, inside(rect, mouse), state.tab as usize == index);
+            draw.text(
+                status,
+                [at.x + 170.0 * UI_SCALE, at.y + 298.0 * UI_SCALE],
+                GRAY,
+                false,
+            );
         }
     }
 
@@ -1689,18 +1930,45 @@ impl Hooks for Ysm {
         let consumed = with_state(|state| {
             let at = layout(screen_rect[2], screen_rect[3]);
             let areas = rects(&at);
-            // Tab strip takes priority over widget and grid clicks.
-            for (index, rect) in areas.tabs.iter().enumerate() {
-                if inside(*rect, mouse) {
-                    state.tab = index as u8;
-                    return true;
-                }
+            if inside(areas.prefer_id, mouse) {
+                let current = pref_bool(state, host, "show_id", false);
+                state.settings.insert("show_id".to_owned(), !current);
+                state.dirty = true;
+                return true;
             }
             if !inside(at.panel(), mouse) {
                 return false;
             }
-            // Left strip controls (texture count/switcher, star, vanilla) are
-            // visible on every tab, so they must work before tab-specific rows.
+            // Toolbar buttons work on every tab.
+            if inside(areas.star_category, mouse) {
+                state.tab = 0;
+                state.star_only = true;
+                state.page = 0;
+                return true;
+            }
+            if inside(areas.all, mouse) {
+                state.tab = 0;
+                state.star_only = false;
+                state.page = 0;
+                return true;
+            }
+            if inside(areas.import, mouse) {
+                do_import = true;
+                return true;
+            }
+            if inside(areas.actions, mouse) {
+                state.tab = 2;
+                return true;
+            }
+            if inside(areas.settings, mouse) {
+                state.tab = 1;
+                return true;
+            }
+            if inside(areas.debug, mouse) {
+                state.tab = 3;
+                return true;
+            }
+            // Left strip controls: texture switcher, star, vanilla.
             if inside(areas.count, mouse) || inside(areas.texture, mouse) {
                 cycle_texture(state);
                 return true;
@@ -1718,9 +1986,8 @@ impl Hooks for Ysm {
                 return true;
             }
             if state.tab != 0 {
-                let _ = match state.tab {
+                match state.tab {
                     1 => {
-                        let mut hit = false;
                         for (index, (key, _)) in SETTING_KEYS.iter().enumerate() {
                             if inside(row_rect(&at, index), mouse) {
                                 let current = pref_bool(state, host, key, true);
@@ -1730,11 +1997,9 @@ impl Hooks for Ysm {
                                     signature::load_trusted_keys(host);
                                 }
                                 state.dirty = true;
-                                hit = true;
                                 break;
                             }
                         }
-                        hit
                     }
                     2 => {
                         let entry = state
@@ -1747,7 +2012,6 @@ impl Hooks for Ysm {
                         names.sort();
                         let mut rows = vec![String::new()];
                         rows.extend(names.into_iter().take(7).map(str::to_owned));
-                        let mut hit = false;
                         for (index, name) in rows.iter().enumerate() {
                             if inside(row_rect(&at, index), mouse) {
                                 state.anim_override = if name.is_empty() {
@@ -1756,14 +2020,12 @@ impl Hooks for Ysm {
                                     Some(name.clone())
                                 };
                                 state.dirty = true;
-                                hit = true;
                                 break;
                             }
                         }
-                        hit
                     }
-                    _ => false,
-                };
+                    _ => {}
+                }
                 return true;
             }
             let (group, _search, prev, next) = ensure_widgets(host, state, screen_rect);
@@ -1774,23 +2036,12 @@ impl Hooks for Ysm {
                         state.page -= 1;
                     }
                     if id == next {
-                        state.page += 1;
+                        let pages = max_page(filtered(state).len()) + 1;
+                        if state.page + 1 < pages {
+                            state.page += 1;
+                        }
                     }
                 }
-                return true;
-            }
-            if inside(areas.star_category, mouse) {
-                state.star_only = true;
-                state.page = 0;
-                return true;
-            }
-            if inside(areas.all, mouse) {
-                state.star_only = false;
-                state.page = 0;
-                return true;
-            }
-            if inside(areas.import, mouse) {
-                do_import = true;
                 return true;
             }
             // A model card: left click selects, right click cycles its texture.
