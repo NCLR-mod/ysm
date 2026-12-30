@@ -385,8 +385,8 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
     }
 }
 
-fn enabled(host: &dyn ClientHost) -> bool {
-    host.setting_bool("enabled").unwrap_or(true)
+fn enabled(state: &State, host: &dyn ClientHost) -> bool {
+    pref_bool(state, host, "enabled", true)
 }
 
 // ---------------------------------------------------------------------------
@@ -465,6 +465,12 @@ fn create_texture(
 
 /// Makes sure the dynamic textures of the selected model and its chosen texture exist.
 fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
+    if !enabled(state, host) {
+        if let Some(active) = state.active.take() {
+            free_textures(host, &active);
+        }
+        return;
+    }
     let Some(model_id) = state.selected.clone() else {
         if let Some(active) = state.active.take() {
             free_textures(host, &active);
@@ -1609,15 +1615,16 @@ impl Hooks for Ysm {
             CREAM,
             false,
         );
+        let version = env!("CARGO_PKG_VERSION");
         let debug = match state.pose_debug.as_ref() {
             Some((age, walk, ground, anim, tick)) => format!(
-                "ysm 0.1.0 | 时长={age:.1} 移动={walk:.2} 着地={} 动作={anim} 进度={tick:.1}",
+                "ysm {version} | 时长={age:.1} 移动={walk:.2} 着地={} 动作={anim} 进度={tick:.1}",
                 if *ground { "是" } else { "否" }
             ),
-            None => "ysm 0.1.0（等待角色姿态数据）".to_owned(),
+            None => format!("ysm {version}（等待角色姿态数据）"),
         };
         let bottom_line: &str = if state.tab == 0 {
-            "左键选模型 · 右键换贴图 · ★ 收藏 · 顶部“导入”添加模型 · 按 Y 关闭"
+            "左键选模型 · 左下“原版”恢复原版皮肤 · 右键换贴图 · 顶部“导入” · 按 Y 关闭"
         } else {
             &debug
         };
@@ -1689,8 +1696,29 @@ impl Hooks for Ysm {
                     return true;
                 }
             }
+            if !inside(at.panel(), mouse) {
+                return false;
+            }
+            // Left strip controls (texture count/switcher, star, vanilla) are
+            // visible on every tab, so they must work before tab-specific rows.
+            if inside(areas.count, mouse) || inside(areas.texture, mouse) {
+                cycle_texture(state);
+                return true;
+            }
+            if inside(areas.star, mouse) {
+                if let Some(id) = state.selected.clone() {
+                    toggle_star(state, &id);
+                }
+                return true;
+            }
+            if inside(areas.vanilla, mouse) {
+                state.selected = None;
+                state.texture_index = 0;
+                state.dirty = true;
+                return true;
+            }
             if state.tab != 0 {
-                let handled = match state.tab {
+                let _ = match state.tab {
                     1 => {
                         let mut hit = false;
                         for (index, (key, _)) in SETTING_KEYS.iter().enumerate() {
@@ -1736,10 +1764,7 @@ impl Hooks for Ysm {
                     }
                     _ => false,
                 };
-                if handled {
-                    return true;
-                }
-                return inside(at.panel(), mouse);
+                return true;
             }
             let (group, _search, prev, next) = ensure_widgets(host, state, screen_rect);
             let outcome = group.mouse_pressed(host, mouse, button, event.modifiers);
@@ -1751,19 +1776,6 @@ impl Hooks for Ysm {
                     if id == next {
                         state.page += 1;
                     }
-                }
-                return true;
-            }
-            if !inside(at.panel(), mouse) {
-                return false;
-            }
-            if inside(areas.count, mouse) || inside(areas.texture, mouse) {
-                cycle_texture(state);
-                return true;
-            }
-            if inside(areas.star, mouse) {
-                if let Some(id) = state.selected.clone() {
-                    toggle_star(state, &id);
                 }
                 return true;
             }
@@ -1779,12 +1791,6 @@ impl Hooks for Ysm {
             }
             if inside(areas.import, mouse) {
                 do_import = true;
-                return true;
-            }
-            if inside(areas.vanilla, mouse) {
-                state.selected = None;
-                state.texture_index = 0;
-                state.dirty = true;
                 return true;
             }
             // A model card: left click selects, right click cycles its texture.

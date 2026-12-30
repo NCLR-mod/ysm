@@ -1,7 +1,7 @@
 id = "ysm"
 name = "玩家模型"
-version = "0.1.1"
-description = "Yes Steve Model 玩家模型移植版：用自定义基岩版模型替换玩家外观，支持从实例模型目录或平台公共模型目录加载 .mxc、.ysm、.zip、.7z 压缩包及原始模型文件夹；支持 V1~V4 容器解密、Molang 与 Semaweave V1 动画表达式、贴图与动画渲染，并可按 Y 打开游戏内模型选择界面和导入模型。0.1.1 通用修复并行层动画、状态动画选择、Molang 伪骨骼与变量、零缩放隐藏部件及骨骼名称兼容，使各类导入模型动作与贴图显示正确。"
+version = "0.1.2"
+description = "Yes Steve Model 玩家模型移植版：用自定义基岩版模型替换玩家外观，支持从实例模型目录或平台公共模型目录加载 .mxc、.ysm、.zip、.7z 压缩包及原始模型文件夹；支持 V1~V4 容器解密、Molang 与 Semaweave V1 动画表达式、贴图与动画渲染，并可按 Y 打开游戏内模型选择界面和导入模型。0.1.2 修复“原版”恢复按钮在其他标签页被吞掉点击的问题，修复关闭“启用玩家模型”后仍残留自定义手臂、隐藏盔甲与高亮描边的问题，并更新界面操作提示。"
 authors = ["Horizon 玩家模型移植组"]
 license = "BSD-3-Clause"
 credits = "移植自 Yes Steve Model（YesSteveModel/LgeacyYSM），由 Horizon 玩家模型移植组制作；原模组作者：哥斯拉、端木、甜粽子及贡献者。"
@@ -14,5 +14,5 @@ wasm_memory_mib = 256
 wasm_call_budget_ms = 8000
 
 [wasm]
-sha512 = "0d5b096c993982b1574c6594cbd5c3e95d5c656aa2603117c0cec7d723e82630a66cea975151073bedc238d8f83f55a2325c91afa8227538be0723d145507e9c"
+sha512 = "908b68001b837ca1d92c510bb8bdbc45e83bd1ad6ad7e5d1b77ad7377cfbdbf58943fb3da78496b1f2698cebdef613530b5dc78557cbe3d18ef7d7b06fdf1717"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

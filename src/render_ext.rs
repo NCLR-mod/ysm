@@ -73,7 +73,7 @@ pub fn background(
     event: &mut RenderHandEvent<'_, '_>,
     state: &mut crate::State,
 ) {
-    if !crate::enabled(host)
+    if !crate::enabled(state, host)
         || !crate::pref_bool(state, host, "hud", true)
         || event.render.hand != Hand::Main
     {
@@ -139,7 +139,7 @@ pub fn arm(
     event: &mut RenderArmEvent<'_>,
     state: &mut crate::State,
 ) {
-    if !crate::enabled(host) || !crate::pref_bool(state, host, "arms", true) {
+    if !crate::enabled(state, host) || !crate::pref_bool(state, host, "arms", true) {
         return;
     }
     let Some(entry) = active(&state.models, &state.active) else { return };
@@ -179,8 +179,8 @@ pub fn arm(
 }
 
 /// Hide vanilla armour / elytra layers that would cover the custom model.
-pub fn worn_equipment(_host: &dyn ClientHost, event: &mut RenderWornEquipmentEvent<'_>, state: &crate::State) {
-    if active(&state.models, &state.active).is_none() {
+pub fn worn_equipment(host: &dyn ClientHost, event: &mut RenderWornEquipmentEvent<'_>, state: &crate::State) {
+    if !crate::enabled(state, host) || active(&state.models, &state.active).is_none() {
         return;
     }
     for slot in [
@@ -200,7 +200,7 @@ pub fn first_person_body(
     event: &mut RenderFirstPersonBodyEvent<'_>,
     state: &crate::State,
 ) {
-    if crate::enabled(host)
+    if crate::enabled(state, host)
         && crate::pref_bool(state, host, "body", true)
         && active(&state.models, &state.active).is_some()
     {
@@ -209,8 +209,11 @@ pub fn first_person_body(
 }
 
 /// Outline colour for custom-model players (subtle cyan, like YSM's selection glow).
-pub fn outline(_host: &dyn ClientHost, event: &mut EntityOutlineEvent<'_>, state: &crate::State) {
-    if event.kind != "minecraft:player" || active(&state.models, &state.active).is_none() {
+pub fn outline(host: &dyn ClientHost, event: &mut EntityOutlineEvent<'_>, state: &crate::State) {
+    if !crate::enabled(state, host)
+        || event.kind != "minecraft:player"
+        || active(&state.models, &state.active).is_none()
+    {
         return;
     }
     if event.outline.is_none() {
