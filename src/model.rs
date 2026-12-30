@@ -9,6 +9,8 @@ pub struct Texture {
     pub width: u32,
     pub height: u32,
     pub rgba: Option<Vec<u8>>,
+    /// Invalid compressed data must not repeatedly stall every client tick.
+    pub decode_failed: bool,
 }
 
 /// One entry of the model's custom animation wheel (`ysm.json`
@@ -298,7 +300,7 @@ fn prioritize_default_texture(textures: &mut Vec<Texture>, default_name: Option<
         textures
             .iter()
             .enumerate()
-            .max_by_key(|(_, texture)| u64::from(texture.width) * u64::from(texture.height))
+            .max_by_key(|(_, texture)| (u64::from(texture.width) * u64::from(texture.height), texture.png.len()))
             .map(|(index, _)| index)
     });
     if let Some(position) = position
@@ -331,12 +333,6 @@ fn default_texture_from_files(files: &[(String, Vec<u8>)]) -> Option<String> {
         }
     }
     None
-}
-
-fn png_size(png: &[u8]) -> Result<(u32, u32), String> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(png));
-    let reader = decoder.read_info().map_err(|e| format!("png: {e}"))?;
-    Ok((reader.info().width, reader.info().height))
 }
 
 /// Decodes a PNG to RGBA8 pixels, row by row from the top left.
@@ -375,6 +371,33 @@ pub fn decode_png(png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((width, height, rgba))
 }
 
+/// Read cheap dimensions without expanding the pixels. Unknown AVIF dimensions
+/// may remain zero until the one requested texture is decoded.
+pub fn image_size(bytes: &[u8]) -> Option<(u32,u32)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len()>=24 && &bytes[12..16]==b"IHDR" {
+        return Some((u32::from_be_bytes(bytes[16..20].try_into().ok()?),u32::from_be_bytes(bytes[20..24].try_into().ok()?)));
+    }
+    if bytes.starts_with(b"RIFF") && bytes.len()>12 && &bytes[8..12]==b"WEBP" {
+        return image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok().map(|d|d.dimensions());
+    }
+    if bytes.starts_with(&[0xff,0xd8,0xff]) {
+        let mut d=jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
+        d.read_info().ok()?;
+        return d.info().map(|i|(i.width.into(),i.height.into()));
+    }
+    None
+}
+impl Texture {
+    pub fn ensure_decoded(&mut self) -> Result<bool,String> {
+        if self.rgba.is_some(){return Ok(true)}
+        if self.decode_failed{return Ok(false)}
+        match decode_image(&self.png) {
+            Ok((w,h,rgba))=>{self.width=w;self.height=h;self.rgba=Some(rgba);Ok(true)}
+            Err(e)=>{self.decode_failed=true;Err(e)}
+        }
+    }
+    pub fn can_decode(&self)->bool{self.rgba.is_some()||!self.decode_failed&&!self.png.is_empty()}
+}
 /// A horizontally flipped copy of RGBA pixels.
 pub fn flip_horizontal(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let w = width as usize;
@@ -603,20 +626,14 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
             merge_anim_file(&mut anims, file);
         }
         let mut roulette = content.meta.roulette;
+        // Encoded images are kept compressed; only a requested skin is decoded.
+        // Raw RGBA already in V3 remains intact. Preserve source dimensions.
+        textures.retain(Texture::can_decode);
         for texture in &mut textures {
-            if texture.rgba.is_some() {
-                continue; // raw RGBA parsed straight from the container
-            }
-            match decode_image(&texture.png) {
-                Ok((w, h, rgba)) => {
-                    texture.width = w;
-                    texture.height = h;
-                    texture.rgba = Some(rgba);
-                }
-                Err(error) => log::warn!("ysm: texture {} in {id}: {error}", texture.name),
+            if texture.rgba.is_none() {
+                if let Some((w,h))=image_size(&texture.png){texture.width=w;texture.height=h;}
             }
         }
-        textures.retain(|texture| texture.rgba.is_some());
         textures.sort_by(|a, b| a.name.cmp(&b.name));
         prioritize_default_texture(&mut textures, Some(&content.meta.default_texture));
         geo.width_scale = if content.meta.width_scale > 0.0 {
@@ -662,17 +679,10 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
     }
     if container.version == 4 {
         let (mut geo, anims, mut textures) = crate::ysgp2::convert(&container.files)?;
+        textures.retain(Texture::can_decode);
         for texture in &mut textures {
-            match decode_image(&texture.png) {
-                Ok((w, h, rgba)) => {
-                    texture.width = w;
-                    texture.height = h;
-                    texture.rgba = Some(rgba);
-                }
-                Err(error) => log::warn!("ysm: texture {} in {id}: {error}", texture.name),
-            }
+            if let Some((w,h))=image_size(&texture.png){texture.width=w;texture.height=h;}
         }
-        textures.retain(|texture| texture.rgba.is_some());
         textures.sort_by(|a, b| a.name.cmp(&b.name));
         let default_texture = default_texture_from_files(&container.files);
         prioritize_default_texture(&mut textures, default_texture.as_deref());
@@ -721,16 +731,17 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
             arm_anim_json.push(bytes.clone());
         } else if base.ends_with(".animation.json") && base.contains("extra") {
             extra_anim_json.push(bytes.clone());
-        } else if lower.ends_with(".png") {
-            match png_size(bytes) {
-                Ok((width, height)) => textures.push(Texture {
+        } else if [".png",".webp",".jpg",".jpeg",".avif"].iter().any(|ext|lower.ends_with(ext)) {
+            match image_size(bytes).or_else(|| (bytes.len()>12 && &bytes[4..8]==b"ftyp").then_some((0,0))) {
+                Some((width, height)) => textures.push(Texture {
                     name: base,
                     png: bytes.clone(),
                     width,
                     height,
                     rgba: None,
+                    decode_failed:false,
                 }),
-                Err(error) => log::warn!("ysm: texture {name} in {id}: {error}"),
+                None => log::warn!("ysm: texture {name} in {id}: unsupported image header"),
             }
         }
     }
@@ -782,4 +793,39 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
         physics,
         roulette,
     })
+}
+
+#[cfg(test)]
+mod lazy_texture_tests{
+ use super::*;
+ fn png()->Vec<u8>{let mut out=Vec::new();{let mut enc=png::Encoder::new(&mut out,2,1);enc.set_color(png::ColorType::Rgba);enc.set_depth(png::BitDepth::Eight);let mut w=enc.write_header().unwrap();w.write_image_data(&[1,2,3,4,5,6,7,8]).unwrap();}out}
+ #[test]fn only_requested_texture_is_decoded_and_pixels_match(){
+  let p=png();let mut textures=(0..20).map(|i|Texture{name:i.to_string(),png:p.clone(),width:2,height:1,rgba:None,decode_failed:false}).collect::<Vec<_>>();
+  assert_eq!(image_size(&p),Some((2,1)));assert!(textures.iter().all(|t|t.rgba.is_none()));
+  assert!(textures[7].ensure_decoded().unwrap());assert_eq!(textures[7].rgba.as_deref(),Some(&[1,2,3,4,5,6,7,8][..]));
+  assert_eq!(textures.iter().filter(|t|t.rgba.is_some()).count(),1);
+  assert!(textures[7].ensure_decoded().unwrap());
+ }
+ #[test]fn corrupt_texture_is_not_repeated_every_tick(){
+  let mut t=Texture{name:"bad".into(),png:vec![1,2,3],width:0,height:0,rgba:None,decode_failed:false};
+  assert!(t.ensure_decoded().is_err());assert!(!t.can_decode());assert!(!t.ensure_decoded().unwrap());
+ }
+}
+
+#[test]
+fn deferred_import_keeps_pixels_lossless_and_avoids_eager_decode(){
+ let mut png=Vec::new();let shape=(512,512);
+ {let mut enc=png::Encoder::new(&mut png,shape.0,shape.1);enc.set_color(png::ColorType::Rgba);enc.set_depth(png::BitDepth::Eight);
+ let mut w=enc.write_header().unwrap();let pixels=(0..shape.0*shape.1*4).map(|i|(i.wrapping_mul(31)%251)as u8).collect::<Vec<_>>();w.write_image_data(&pixels).unwrap();}
+ let start=std::time::Instant::now();
+ let old=(0..12).map(|_|decode_image(&png).unwrap().2).collect::<Vec<_>>();
+ let eager=start.elapsed();
+ let start=std::time::Instant::now();
+ let mut deferred=(0..12).map(|i|{let (width,height)=image_size(&png).unwrap();Texture{name:i.to_string(),png:png.clone(),width,height,rgba:None,decode_failed:false}}).collect::<Vec<_>>();
+ let listing=start.elapsed();
+ assert!(deferred[0].ensure_decoded().unwrap());
+ let first=start.elapsed();
+ assert_eq!(deferred[0].rgba.as_ref().unwrap(),&old[0]);
+ assert_eq!(deferred.iter().filter(|t|t.rgba.is_some()).count(),1);
+ eprintln!("12 synthetic 512x512 textures: eager={eager:?}, metadata-only={listing:?}, first selected decode={first:?}; decoded memory old={} new={}",12*512*512*4,512*512*4);
 }

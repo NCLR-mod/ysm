@@ -531,6 +531,7 @@ fn parse_models(reader: &mut Reader<'_>, format: u32) -> Result<ParsedGeometry, 
             mirror: false,
             never_render: raw.dont_render,
             cubes: vec![Cube {
+                    transform:std::sync::OnceLock::new(),
                 quads: raw.quads.clone(),
                 pivot: [0.0; 3],
                 rotation: [0.0; 3],
@@ -631,6 +632,7 @@ fn parse_texture_files(
             width,
             height,
             rgba,
+            decode_failed:false,
         });
     }
     Ok(())
@@ -964,6 +966,7 @@ fn parse_sub_entity(reader: &mut Reader<'_>, format: u32) -> Result<SubEntity, S
             width,
             height,
             rgba,
+            decode_failed:false,
         });
     }
     parse_models(reader, format)?;
@@ -1159,6 +1162,7 @@ fn legacy_texture(
         width,
         height,
         rgba: Some(data),
+        decode_failed:false,
     });
     Ok(())
 }

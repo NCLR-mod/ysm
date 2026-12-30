@@ -19,6 +19,20 @@ pub struct Cube {
     pub pivot: [f32; 3],
     /// Rotation in radians, already sign-adjusted like `GeoCube.createFromPojoCube`.
     pub rotation: [f32; 3],
+    pub(crate) transform: std::sync::OnceLock<crate::math::Affine>,
+}
+impl Cube {
+    pub fn matrix(&self)->crate::math::Affine {
+        use crate::math::Affine;
+        *self.transform.get_or_init(||{
+            let p=self.pivot;
+            Affine::translate(p[0],p[1],p[2])
+               .mul(&Affine::rotate_z(self.rotation[2]))
+               .mul(&Affine::rotate_y(self.rotation[1]))
+               .mul(&Affine::rotate_x(self.rotation[0]))
+               .mul(&Affine::translate(-p[0],-p[1],-p[2]))
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -623,6 +637,7 @@ fn parse_cube(
         _ => {}
     }
     Cube {
+        transform:std::sync::OnceLock::new(),
         quads,
         pivot,
         rotation,
@@ -667,4 +682,15 @@ fn make_quad(corners: [[f32; 3]; 4], uv: [f32; 4], mirror: bool) -> Option<Quad>
         uv,
         mirror,
     })
+}
+
+#[test]
+fn static_cube_transform_is_reused_without_changing_vertices(){
+ use crate::math::Affine;
+ let c=Cube{quads:vec![],pivot:[0.1,0.2,0.3],rotation:[0.3,-0.4,0.6],transform:std::sync::OnceLock::new()};
+ let p=c.pivot;
+ let expected=Affine::translate(p[0],p[1],p[2]).mul(&Affine::rotate_z(c.rotation[2])).mul(&Affine::rotate_y(c.rotation[1])).mul(&Affine::rotate_x(c.rotation[0])).mul(&Affine::translate(-p[0],-p[1],-p[2]));
+ assert!(c.transform.get().is_none());
+ for pos in [[1.,2.,3.],[0.,0.,0.],[-1.,0.3,1.2]]{assert_eq!(c.matrix().point(pos),expected.point(pos));}
+ assert!(c.transform.get().is_some());
 }

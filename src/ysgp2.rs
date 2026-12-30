@@ -784,6 +784,7 @@ pub fn convert(chunks: &[(String, Vec<u8>)]) -> Result<(Model, AnimFile, Vec<Tex
                 mirror: false,
                 never_render: false,
                 cubes: vec![Cube {
+                    transform:std::sync::OnceLock::new(),
                     quads,
                     pivot: [0.0; 3],
                     rotation: [0.0; 3],
@@ -904,6 +905,7 @@ pub fn convert(chunks: &[(String, Vec<u8>)]) -> Result<(Model, AnimFile, Vec<Tex
                     width: 0,
                     height: 0,
                     rgba: None,
+                    decode_failed:false,
                 });
             }
         }

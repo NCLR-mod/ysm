@@ -1016,12 +1016,7 @@ pub fn draw_world(
             continue;
         }
         for cube in &bone.cubes {
-            let pivot = cube.pivot;
-            let cube_matrix = Affine::translate(pivot[0], pivot[1], pivot[2])
-                .mul(&Affine::rotate_z(cube.rotation[2]))
-                .mul(&Affine::rotate_y(cube.rotation[1]))
-                .mul(&Affine::rotate_x(cube.rotation[0]))
-                .mul(&Affine::translate(-pivot[0], -pivot[1], -pivot[2]));
+            let cube_matrix=cube.matrix();
             let matrix = world[index].mul(&cube_matrix);
             for quad in &cube.quads {
                 let corners = quad

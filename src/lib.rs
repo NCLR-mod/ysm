@@ -121,6 +121,7 @@ struct State {
     /// File name -> modified millis last seen.
     seen: HashMap<String, u64>,
     pending: VecDeque<String>,
+    work_tick: u64,
     selected: Option<String>,
     texture_index: usize,
     active: Option<ActiveTextures>,
@@ -224,6 +225,7 @@ impl ysm_commands::CommandState for State {
     fn selected(&self) -> Option<&str> { self.selected.as_deref() }
     fn texture_index(&self) -> usize { self.texture_index }
     fn select_model(&mut self, model: &str, texture: usize) {
+        if self.selected.as_deref()!=Some(model){self.anims.clear();invalidate_preview(self);}
         self.selected = Some(model.to_owned());
         self.texture_index = texture;
         self.settings.insert("enabled".to_owned(), true);
@@ -257,6 +259,7 @@ impl Default for State {
             models: Vec::new(),
             seen: HashMap::new(),
             pending: VecDeque::new(),
+            work_tick: 0,
             selected: None,
             texture_index: 0,
             active: None,
@@ -522,23 +525,19 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
         return;
     };
 
-    // Drop a stale GPU image/job from another model or texture selection.
+    // Only discard a genuinely stale image or job. When the first frame
+    // is pending, keep advancing its rasterisation instead of restarting it.
     let stale = with_state(|state| {
-        let matches = state
-            .preview_uploaded
-            .as_ref()
-            .is_some_and(|(id, texture, ..)| id == &model_id && *texture == texture_index);
-        if !matches {
-            state.preview_uploaded = None;
-            state.preview_job = None;
-            state.preview_last = 0;
+        if state.preview_job.as_ref().is_some_and(|j|j.model!=model_id||j.texture!=texture_index){
+            state.preview_job=None;
+            state.preview_last=0;
         }
-        !matches
+        let stale=state.preview_uploaded.as_ref().is_some_and(|(id,tex,..)|id!=&model_id||*tex!=texture_index);
+        if stale{state.preview_uploaded=None;state.preview_last=0;}
+        stale
     });
     if stale {
-        if let Ok(identifier) = Identifier::parse(PREVIEW_ID) {
-            let _ = host.free_dynamic_texture(&identifier);
-        }
+        if let Ok(identifier)=Identifier::parse(PREVIEW_ID){let _=host.free_dynamic_texture(&identifier);}
     }
 
     let uploaded = with_state(|state| state.preview_uploaded.is_some());
@@ -577,75 +576,6 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
                 }
             }
         }
-        // First frame of a new selection: render once synchronously so the
-        // picker immediately shows the real model; animation frames are
-        // chunked afterwards.
-        let pose = with_state(|state| render_ext::player_pose(&*host, state));
-        let rendered = with_state(|state| -> Option<(Vec<u8>, u32, u32)> {
-            let index = state
-                .models
-                .iter()
-                .position(|model| model.id == model_id)
-                .unwrap();
-            let entry = &state.models[index];
-            let textures = &entry.textures;
-            let texture_index = state.texture_index.min(textures.len() - 1);
-            let texture = &textures[texture_index];
-            let rgba = texture
-                .rgba
-                .as_ref()
-                .map(|rgba| (rgba.as_slice(), texture.width, texture.height));
-            let hidden = hidden_part_roots(state, entry);
-            let memory = state.anims.entry(2).or_default();
-            let values = render::base_vars(&pose, pose.age - memory.start);
-            let mut vars = crate::molang::Vars::new(&values);
-            render::apply_extra_vars(&mut vars, &pose);
-            let animation = choose_with_override(
-                entry,
-                memory,
-                &pose,
-                &mut vars,
-                millis as f64,
-                state.anim_override.as_deref(),
-            );
-            let mut physics = crate::physics::PhysicsBank::default();
-            Some((
-                preview::render(
-                    &entry.geo,
-                    &animation,
-                    &pose,
-                    &mut physics,
-                    rgba,
-                    PREVIEW_W,
-                    PREVIEW_H,
-                    if hidden.is_empty() { None } else { Some(hidden.as_slice()) },
-                ),
-                PREVIEW_W,
-                PREVIEW_H,
-            ))
-        });
-        if let Some((pixels, width, height)) = rendered {
-            let Ok(identifier) = Identifier::parse(PREVIEW_ID) else { return; };
-            let _ = host.free_dynamic_texture(&identifier);
-            match host.create_dynamic_texture(&identifier, width, height, &pixels) {
-                Ok(()) => {
-                    with_state(|state| {
-                        state.preview_uploaded =
-                            Some((model_id.clone(), texture_index, width, height));
-                        state.preview_last = millis;
-                        state.preview_cache = Some(PreviewCache {
-                            model: model_id,
-                            texture: texture_index,
-                            width,
-                            height,
-                            pixels,
-                        });
-                    });
-                }
-                Err(error) => log::warn!("ysm: preview upload failed: {error}"),
-            }
-        }
-        return;
     }
 
     // Animated update: advance at most one bounded rasterisation chunk this
@@ -687,12 +617,23 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
             }
             return;
         }
-        if millis.saturating_sub(state.preview_last) < PREVIEW_INTERVAL_MS {
+        if state.preview_last!=0 && millis.saturating_sub(state.preview_last) < PREVIEW_INTERVAL_MS {
             return;
         }
         let Some(index) = state.models.iter().position(|model| model.id == model_id) else {
             return;
         };
+        // Decode only the selected skin, once. Do not show a gray
+        // placeholder that would be incorrectly cached as the actual model.
+        let texture=&mut state.models[index].textures[texture_index];
+        if texture.rgba.is_none() {
+            match texture.ensure_decoded(){
+                Ok(true)=>{},Ok(false)=>return,
+                Err(error)=>{log::warn!("ysm: selected preview texture failed: {error}");return}
+            }
+            // Decoding is the expensive work for this tick. Raster next tick.
+            return;
+        }
         let pose = render_ext::player_pose(&*host, state);
         let entry = &state.models[index];
         let textures = &entry.textures;
@@ -745,7 +686,8 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
     });
     if let Some(cache) = completed {
         let Ok(identifier) = Identifier::parse(PREVIEW_ID) else { return; };
-        match host.update_dynamic_texture(&identifier, cache.width, cache.height, &cache.pixels) {
+        let result=if with_state(|state|state.preview_uploaded.is_some()){host.update_dynamic_texture(&identifier,cache.width,cache.height,&cache.pixels)}else{host.create_dynamic_texture(&identifier,cache.width,cache.height,&cache.pixels)};
+        match result {
             Ok(()) => {
                 with_state(|state| {
                     state.preview_uploaded =
@@ -813,7 +755,7 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
             } else {
                 0
             };
-            out.push((slot, entry.id.clone(), texture));
+            if entry.textures[texture].can_decode(){out.push((slot, entry.id.clone(), texture));}
         }
         out
     });
@@ -860,7 +802,7 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
                 .iter()
                 .find(|cache| cache.model == *model && cache.texture == *texture)
             {
-                cached_uploads.push((*slot, model.clone(), *texture, hit.pixels.clone()));
+                if cached_uploads.is_empty(){cached_uploads.push((*slot,model.clone(),*texture,hit.pixels.clone()));}
             } else {
                 missing.push((*slot, model.clone(), *texture));
             }
@@ -904,16 +846,8 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
                     } else {
                         let tex = &mut entry.textures[texture];
                         if tex.rgba.is_none() {
-                            match model::decode_image(&tex.png) {
-                                Ok((width, height, rgba)) => {
-                                    tex.width = width;
-                                    tex.height = height;
-                                    tex.rgba = Some(rgba);
-                                }
-                                Err(error) => {
-                                    log::warn!("ysm: decode {model} card texture: {error}");
-                                }
-                            }
+                            if let Err(error)=tex.ensure_decoded(){log::warn!("ysm: decode {model} card texture: {error}");}
+                            return; // keep decoding and raster in separate ticks
                         }
                         tex.rgba.is_some()
                     }
@@ -1020,6 +954,20 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
     }
 }
 
+const DECODED_TEXTURE_CACHE_BYTES:usize=48<<20;
+fn trim_decoded_textures(state:&mut State){
+ let mut total=state.models.iter().flat_map(|m|&m.textures).filter(|t|!t.png.is_empty()).filter_map(|t|t.rgba.as_ref()).map(Vec::len).sum::<usize>();
+ if total<=DECODED_TEXTURE_CACHE_BYTES{return}
+ let selected=state.selected.as_deref();
+ let card=state.card_job.as_ref().map(|j|(j.model.as_str(),j.texture));
+ for model in &mut state.models{
+  for (index,t) in model.textures.iter_mut().enumerate(){
+   if total<=DECODED_TEXTURE_CACHE_BYTES{return}
+   if t.png.is_empty()||(selected==Some(model.id.as_str())&&index==state.texture_index)||card==Some((model.id.as_str(),index)){continue}
+   if let Some(pixels)=t.rgba.take(){total=total.saturating_sub(pixels.len());}
+  }
+ }
+}
 fn enabled(state: &State, host: &dyn ClientHost) -> bool {
     pref_bool(state, host, "enabled", true)
 }
@@ -1114,7 +1062,9 @@ fn queue_files(state: &mut State, files: Vec<(String, u64)>) {
                 state.card_job = None;
             }
         }
-        state.pending.push_back(name);
+        if !state.pending.contains(&name) {
+            if state.selected.as_deref()==Some(sources::model_id_of(&name).as_str()){state.pending.push_front(name);}else{state.pending.push_back(name);}
+        }
     }
 }
 
@@ -1273,7 +1223,7 @@ fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
             entry.geo.uses_mirror,
         )
     };
-    if width == 0 || height == 0 || width > MAX_TEXTURE_SIDE || height > MAX_TEXTURE_SIDE {
+    if width > MAX_TEXTURE_SIDE || height > MAX_TEXTURE_SIDE {
         log::warn!(
             "ysm: texture {name} of {model_id} is {width}x{height}, over the {MAX_TEXTURE_SIDE} cap"
         );
@@ -1284,20 +1234,13 @@ fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
         let entry = &mut state.models[index];
         let texture = &mut entry.textures[texture_index];
         if texture.rgba.is_none() {
-            match model::decode_image(&texture.png) {
-                Ok((w, h, rgba)) => {
-                    texture.width = w;
-                    texture.height = h;
-                    texture.rgba = Some(rgba);
-                }
-                Err(error) => {
-                    log::warn!("ysm: decode {name} of {model_id}: {error}");
-                }
-            }
+            if let Err(error)=texture.ensure_decoded(){log::warn!("ysm: decode {name} of {model_id}: {error}");}
+            // Upload on the next tick instead of doubling the decode stall.
+            return;
         }
         texture.rgba.is_some()
     };
-    if !decoded {
+    if !decoded || state.models[index].textures[texture_index].width==0 || state.models[index].textures[texture_index].height==0 || state.models[index].textures[texture_index].width>MAX_TEXTURE_SIDE || state.models[index].textures[texture_index].height>MAX_TEXTURE_SIDE {
         return;
     }
     let sprite = model::sprite_id(&model_id, &name);
@@ -1538,6 +1481,11 @@ fn debug_lines(state: &State, _host: &dyn ClientHost) -> Vec<String> {
         state.models.len(),
         state.selected.as_deref().unwrap_or("原版")
     ));
+    if let Some(entry)=state.selected.as_deref().and_then(|id|state.models.iter().find(|m|m.id==id)){
+        lines.push(format!("动画资源：{} 个动作 / {} 个控制器",entry.anims.animations.len(),entry.controllers.controllers.len()));
+        if entry.anims.animations.is_empty(){lines.push("模型未提供可读取的动画数据".to_owned());}
+    }
+    if !state.pending.is_empty(){lines.push(format!("待加载模型：{}",state.pending.len()));}
     lines.push(format!(
         "缓存：热={} 冷={} 已清理={}",
         state.cache_stats.hot, state.cache_stats.cold, state.cache_stats.swept
@@ -3096,6 +3044,8 @@ fn select_model(state: &mut State, id: &str) {
     if state.selected.as_deref() != Some(id) {
         state.selected = Some(id.to_owned());
         state.texture_index = 0;
+        state.anims.clear();
+        invalidate_preview(state);
     }
     state.dirty = true;
 }
@@ -3176,7 +3126,8 @@ impl Hooks for Ysm {
         // Heartbeat: a 1 Hz tick log that runs whether or not the player model
         // renders, so the log can tell a dead group from a silent render hook.
         let now = host.millis();
-        if now - state_heartbeat().load(Ordering::Relaxed) >= 1000 {
+        let work_tick=with_state(|s|{s.work_tick=s.work_tick.wrapping_add(1);s.work_tick});
+        if now.saturating_sub(state_heartbeat().load(Ordering::Relaxed)) >= 1000 {
             state_heartbeat().store(now, Ordering::Relaxed);
             let fired = with_state(|s| s.pose_debug.is_some());
             log::info!("ysm tick: alive, render_hook_fired={fired}");
@@ -3212,11 +3163,8 @@ impl Hooks for Ysm {
             if let Some(active) = active {
                 free_textures(host, &active);
             }
-            if with_state(|state| !state.quick_menu) {
-                ensure_preview_uploaded(host);
-                if with_state(|state| state.tab == 0) {
-                    ensure_card_previews(host);
-                }
+            if work_tick%5!=0 && with_state(|state| !state.quick_menu) {
+                if work_tick%2==0 || with_state(|s|s.tab!=0){ensure_preview_uploaded(host);}else{ensure_card_previews(host);}
             }
         } else {
             if with_state(|state| state.preview_uploaded.take().is_some()) {
@@ -3368,7 +3316,13 @@ impl Hooks for Ysm {
                 queue_files(state, files);
             }
             // One pending `.ysm` a tick keeps each call inside the wasm budget.
-            state.pending.pop_front()
+            if work_tick%5!=0{return None}
+            let selecting=host.mod_screen()==Some(MOD);
+            let selected=state.selected.as_deref();
+            if let Some(index)=state.pending.iter().position(|name|Some(sources::model_id_of(name).as_str())==selected){return state.pending.remove(index);}
+            // Bulk cataloguing happens in the picker or while the player is
+            // standing still; never load unrelated models during movement.
+            if selecting||(!state.preview_pose.as_ref().is_some_and(|p|p.walk_speed>0.05)&&work_tick%20==0){state.pending.pop_front()}else{None}
         });
         if let Some(name) = job {
             let id = sources::model_id_of(&name);
@@ -3376,6 +3330,10 @@ impl Hooks for Ysm {
             let outcome = sources::read(&*host, &name)
                 .and_then(|bytes| sources::load(&*host, &name, &bytes));
             if outcome.is_ok() {
+                let stale=with_state(|s|{
+                    if s.active.as_ref().is_some_and(|active|active.model==id){s.anims.clear();s.active.take()}else{None}
+                });
+                if let Some(active)=stale{free_textures(host,&active);}
                 storage::touch(&*host, &name, now);
                 if let Some(status) = signature::last_status() {
                     with_state(|state| state.signature_status = Some(status));
@@ -3389,11 +3347,13 @@ impl Hooks for Ysm {
             with_state(|state| match outcome {
                 Ok(entry) => {
                     log::info!(
-                        "ysm: loaded model {} ({}) from {name}, {} bones, {} textures",
+                        "ysm: loaded model {} ({}) from {name}, {} bones, {} textures, {} animation clips, {} controllers",
                         entry.id,
                         entry.display,
                         entry.geo.bones.len(),
-                        entry.textures.len()
+                        entry.textures.len(),
+                        entry.anims.animations.len(),
+                        entry.controllers.controllers.len()
                     );
                     let id = entry.id.clone();
                     state.models.retain(|model| model.id != id);
@@ -3439,7 +3399,8 @@ impl Hooks for Ysm {
                     }
                 }
             }
-            activate_textures(&mut *host, state);
+            if work_tick%5!=0{activate_textures(&mut *host,state);}
+            if work_tick%10==0{trim_decoded_textures(state);}
             if state.dirty && host.millis().saturating_sub(state.saved_at) > 400 {
                 state.dirty = false;
                 state.saved_at = host.millis();
