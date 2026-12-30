@@ -2,8 +2,9 @@
 //! first-person arms/body, worn equipment layers and entity outlines.
 //!
 //! The `Background` and arm stages follow YesSteveModel's own Forge handlers
-//! (`RenderFirstPlayerBackground` and `ReplacePlayerHandRenderEvent`): the
-//! model's `Background`, `LeftArm` and `RightArm` top-level bones are drawn in
+//! (`RenderFirstPlayerBackground` and `ReplacePlayerHandRenderEvent`): YSM's
+//! special `Background`, `LeftArm` and `RightArm` bones are found anywhere in
+//! the hierarchy (their descendants inherit the same render mask) and drawn in
 //! the first-person hand view space with the same bob/view transforms, driven
 //! by the model's animation controllers so they move with the player.
 
@@ -67,10 +68,12 @@ fn choose_animation<'a>(
 
 /// The animated top-left model (`RenderFirstPlayerBackground`).
 ///
-/// YSM models that carry a top-level `Background` bone draw that bone in the
-/// hand view space at `(0, -1.5, 0)`, following view bob. Models without one
-/// get a small full-model preview in the same corner so the HUD still shows the
-/// selected custom model. Drawn once per frame, on the main hand only.
+/// Only YSM models that actually carry a bone named `Background` draw that
+/// subtree in the hand view space at `(0, -1.5, 0)`, following view bob. Like
+/// the original handler (`hasCustomLimbs`), models without one draw nothing
+/// here; falling back to the whole model made every frame render the entire
+/// character a second time and was a major source of lag.
+/// Drawn once per frame, on the main hand only.
 pub fn background(
     host: &dyn ClientHost,
     event: &mut RenderHandEvent<'_, '_>,
@@ -84,59 +87,46 @@ pub fn background(
     }
     let Some(entry) = active(&state.models, &state.active) else { return };
     let Some(active) = state.active.as_ref() else { return };
+    // YSMClientMapper marks the exact bone `Background` and recursively gives
+    // its descendants partMask 3; nested bones below the single model root
+    // must be found too.
+    let bg = render::find_bones(&entry.geo, &["background"]);
+    if bg.is_empty() {
+        return;
+    }
     let pose = player_pose(host, state);
     let now = host.millis() as f64;
     let memory = state.anims.entry(0).or_default();
     let animation = choose_animation(entry, memory, &pose, now, state.anim_override.as_deref());
     let mut physics = PhysicsBank::default();
 
-    let mut bg = render::root_indices(&entry.geo, &["background"], false);
-    if bg.is_empty() {
-        bg = render::root_indices(&entry.geo, &["background"], true);
-    }
     let draw = &mut *event.draw;
     draw.push();
-    if bg.is_empty() {
-        // No dedicated Background bone: scale the whole model down into the
-        // top-left corner of the hand view space.
-        draw.translate([-0.55, 0.25, -0.8]);
-        draw.scale([0.32, 0.32, 0.32]);
-        render::draw_bones(
-            &entry.geo,
-            &animation,
-            &pose,
-            &active.sprite,
-            active.mirror.as_deref(),
-            &mut physics,
-            draw,
-            None,
-        );
-    } else {
-        // YSM's bobView: the model's Background bone already carries the
-        // top-left offset; -1.5 blocks lowers it into the corner, and a small
-        // walk bob keeps it alive while moving.
-        let speed = (event.render.velocity[0].powi(2) + event.render.velocity[2].powi(2)).sqrt();
-        let phase = host.millis() as f32 * 0.014;
-        let bob = (speed * 0.04).min(0.06) as f32;
-        draw.translate([-phase.sin() * bob * 0.5, phase.cos().abs() * bob, 0.0]);
-        draw.translate([0.0, -1.5, 0.0]);
-        render::draw_bones(
-            &entry.geo,
-            &animation,
-            &pose,
-            &active.sprite,
-            active.mirror.as_deref(),
-            &mut physics,
-            draw,
-            Some(&bg),
-        );
-    }
+    // YSM's bobView: the model's Background bone already carries the
+    // top-left offset; -1.5 blocks lowers it into the corner, and a small
+    // walk bob keeps it alive while moving.
+    let speed = (event.render.velocity[0].powi(2) + event.render.velocity[2].powi(2)).sqrt();
+    let phase = host.millis() as f32 * 0.014;
+    let bob = (speed * 0.04).min(0.06) as f32;
+    draw.translate([-phase.sin() * bob * 0.5, phase.cos().abs() * bob, 0.0]);
+    draw.translate([0.0, -1.5, 0.0]);
+    render::draw_bones(
+        &entry.geo,
+        &animation,
+        &pose,
+        &active.sprite,
+        active.mirror.as_deref(),
+        &mut physics,
+        draw,
+        Some(&bg),
+    );
     draw.pop();
 }
 
-/// First-person arm: draw only the model's `LeftArm` / `RightArm` top-level
-/// bone (with its children and animation) using YesSteveModel's transforms,
-/// and cancel vanilla's arm.
+/// First-person arm: draw only the model's `LeftArm` / `RightArm` subtree
+/// (they are nested under `Arm`, not top-level roots) using YesSteveModel's
+/// transforms, and cancel vanilla's arm. If a model has no custom arm bone,
+/// leave the vanilla arm untouched instead of falling back to the whole model.
 pub fn arm(
     host: &dyn ClientHost,
     event: &mut RenderArmEvent<'_>,
@@ -152,9 +142,12 @@ pub fn arm(
     } else {
         &["rightarm", "right_arm", "armright"]
     };
-    let mut roots = render::root_indices(&entry.geo, names, true);
+    let mut roots = render::find_bones(&entry.geo, names);
     if roots.is_empty() {
-        roots = render::root_indices(&entry.geo, &["arm"], true);
+        roots = render::find_bones(&entry.geo, &["arm"]);
+    }
+    if roots.is_empty() {
+        return;
     }
     let pose = player_pose(host, state);
     let now = host.millis() as f64;
@@ -175,7 +168,7 @@ pub fn arm(
         active.mirror.as_deref(),
         &mut physics,
         draw,
-        if roots.is_empty() { None } else { Some(&roots) },
+        Some(&roots),
     );
     draw.pop();
     event.cancelled = true;
@@ -198,13 +191,15 @@ pub fn worn_equipment(host: &dyn ClientHost, event: &mut RenderWornEquipmentEven
 }
 
 /// First-person body: opt into the custom model's body when looking down.
+/// Off by default like standard YSM (which hides the world model in first
+/// person unless a first-person-body mod is in use).
 pub fn first_person_body(
     host: &dyn ClientHost,
     event: &mut RenderFirstPersonBodyEvent<'_>,
     state: &crate::State,
 ) {
     if crate::enabled(state, host)
-        && crate::pref_bool(state, host, "body", true)
+        && crate::pref_bool(state, host, "body", false)
         && active(&state.models, &state.active).is_some()
     {
         event.body.show = true;

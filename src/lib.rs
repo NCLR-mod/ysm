@@ -565,6 +565,7 @@ fn save_selection(host: &dyn ClientHost, state: &State) {
         stars: state.stars.clone(),
         settings: state.settings.clone(),
         anim_override: state.anim_override.clone(),
+        legacy_texture: false,
     };
     prefs.save(host);
 }
@@ -1316,7 +1317,10 @@ impl Hooks for Ysm {
                 state.loaded = true;
                 let prefs = load_selection(&*host);
                 state.selected = prefs.model;
-                state.texture_index = prefs.texture;
+                // Old schema stored a texture index into the alphabetically
+                // sorted list, so a 32x32 `arrow` icon could sit at slot 0.
+                // Reset once on migration to the model's real default texture.
+                state.texture_index = if prefs.legacy_texture { 0 } else { prefs.texture };
                 state.stars = prefs.stars;
                 state.settings = prefs.settings;
                 state.anim_override = prefs.anim_override;
@@ -1458,6 +1462,32 @@ impl Hooks for Ysm {
         events::on_event(host, event.name, event.payload, event.response);
     }
 
+    fn camera_pose(&self, host: &dyn ClientHost, event: &mut mod_api::CameraPoseEvent<'_>) {
+        if !host.camera_type().is_first_person() {
+            return;
+        }
+        if !with_state(|state| {
+            enabled(state, host) && pref_bool(state, host, "body", false)
+        }) {
+            return;
+        }
+        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.as_ref() else { return };
+        let Some(entry) = state
+            .active
+            .as_ref()
+            .and_then(|active| state.models.iter().find(|model| model.id == active.model))
+        else {
+            return;
+        };
+        // YSM's ViewLocator (or Head pivot fallback) replaces the vanilla
+        // 1.62-block eye height; keep stance/swim offsets relative to vanilla.
+        let desired = render::view_eye_height(&entry.geo);
+        if desired.is_finite() {
+            event.position[1] += f64::from(desired - 1.62);
+        }
+    }
+
     fn render_hand(&self, host: &dyn ClientHost, event: &mut RenderHandEvent<'_, '_>) -> Flow {
         let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = guard.as_mut() {
@@ -1561,15 +1591,33 @@ impl Hooks for Ysm {
                 state.pose_history.remove(0);
             }
         }
-        let cues = render::draw(
-            &entry.geo,
-            &animation,
-            &pose,
-            &sprite,
-            mirror.as_deref(),
-            &mut memory.physics,
-            &mut *event.draw,
-        );
+        let hidden = if event.who.local && host.camera_type().is_first_person() {
+            render::find_bones(&entry.geo, &["allhead"])
+        } else {
+            Vec::new()
+        };
+        let cues = if hidden.is_empty() {
+            render::draw(
+                &entry.geo,
+                &animation,
+                &pose,
+                &sprite,
+                mirror.as_deref(),
+                &mut memory.physics,
+                &mut *event.draw,
+            )
+        } else {
+            render::draw_bones_hiding(
+                &entry.geo,
+                &animation,
+                &pose,
+                &sprite,
+                mirror.as_deref(),
+                &mut memory.physics,
+                &mut *event.draw,
+                &hidden,
+            )
+        };
         memory.last_tick = frame_tick;
         let record = state
             .settings

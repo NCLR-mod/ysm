@@ -529,8 +529,9 @@ fn collect_cues(
 }
 
 /// Top-level bones whose name matches `names` (lowercase; substring when
-/// `contains` is true, exact otherwise). YSM's `Background`, `LeftArm` and
-/// `RightArm` special bones are top-level bones.
+/// `contains` is true, exact otherwise). Kept for callers that really want
+/// roots only; YSM's special part bones (`LeftArm`, `RightArm`, `Background`,
+/// `AllHead`) are usually nested under a single `Root`, so use `find_bones`.
 pub fn root_indices(model: &Model, names: &[&str], contains: bool) -> Vec<usize> {
     model
         .roots
@@ -543,6 +544,44 @@ pub fn root_indices(model: &Model, names: &[&str], contains: bool) -> Vec<usize>
                 .any(|want| if contains { name.contains(want) } else { name == *want })
         })
         .collect()
+}
+
+/// All bones anywhere in the hierarchy whose name equals one of `names`
+/// (ASCII case-insensitive). YSM marks special render parts by bone name and
+/// recursively propagates the mask to every descendant, regardless of depth.
+pub fn find_bones(model: &Model, names: &[&str]) -> Vec<usize> {
+    model
+        .bones
+        .iter()
+        .enumerate()
+        .filter(|(_, bone)| {
+            let name = bone.name.to_ascii_lowercase();
+            names.iter().any(|want| name == *want)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// First-person camera height from the model, matching YSM's
+/// `PlayerCapability`: the `ViewLocator` bone's pivot scaled by the model's
+/// width scale, falling back to the `Head` / `AllHead` pivot and finally the
+/// vanilla 24 px (1.5 blocks). Geometry pivots are already in blocks, so the
+/// pixel-space YSM value divided by 16 is `pivot_y * width_scale`.
+pub fn view_eye_height(model: &Model) -> f32 {
+    let scale = if model.width_scale > 0.0 { model.width_scale } else { 1.0 };
+    for name in ["viewlocator", "head", "allhead"] {
+        if let Some(bone) = model
+            .bones
+            .iter()
+            .find(|bone| bone.name.eq_ignore_ascii_case(name))
+        {
+            let height = bone.pivot[1] * scale;
+            if height.is_finite() && height > 0.1 {
+                return height;
+            }
+        }
+    }
+    24.0 / 16.0
 }
 
 /// Maps a model-space point into the entity frame used by `draw`'s quad calls.
@@ -789,8 +828,22 @@ pub fn bone_matrices(
     (world, visible, primary_tick)
 }
 
+/// Marks the given bones and all of their descendants.
+fn mark_subtrees(model: &Model, roots: &[usize]) -> Vec<bool> {
+    let mut marked = vec![false; model.bones.len()];
+    let mut stack = roots.to_vec();
+    while let Some(index) = stack.pop() {
+        if index < marked.len() && !marked[index] {
+            marked[index] = true;
+            stack.extend_from_slice(&model.bones[index].children);
+        }
+    }
+    marked
+}
+
 /// Draws the model's quads using precomputed `world` matrices. `subtree`
-/// restricts drawing to the given top-level bones and all their descendants.
+/// restricts drawing to the given bones and all their descendants; `hidden`
+/// removes the given bones and their descendants.
 pub fn draw_world(
     model: &Model,
     world: &[Affine],
@@ -799,22 +852,15 @@ pub fn draw_world(
     mirror_sprite: Option<&str>,
     draw: &mut dyn BlockEntityDrawContext,
     subtree: Option<&[usize]>,
+    hidden: Option<&[usize]>,
 ) {
-    let allowed = subtree.map(|roots| {
-        let mut allow = vec![false; model.bones.len()];
-        let mut stack = roots.to_vec();
-        while let Some(index) = stack.pop() {
-            if index < allow.len() && !allow[index] {
-                allow[index] = true;
-                stack.extend_from_slice(&model.bones[index].children);
-            }
-        }
-        allow
-    });
+    let allowed = subtree.map(|roots| mark_subtrees(model, roots));
+    let blocked = hidden.map(|roots| mark_subtrees(model, roots));
     for (index, bone) in model.bones.iter().enumerate() {
         if bone.never_render
             || !visible.get(index).copied().unwrap_or(true)
             || allowed.as_ref().is_some_and(|a| !a[index])
+            || blocked.as_ref().is_some_and(|b| b[index])
         {
             continue;
         }
@@ -860,6 +906,34 @@ pub fn draw_bones(
     draw: &mut dyn BlockEntityDrawContext,
     subtree: Option<&[usize]>,
 ) -> Vec<Cue> {
+    draw_bones_impl(model, layers, pose, sprite, mirror_sprite, physics, draw, subtree, None)
+}
+
+/// Draws the whole model except the subtrees rooted at `hidden` bones.
+pub fn draw_bones_hiding(
+    model: &Model,
+    layers: &[ActiveLayer],
+    pose: &PoseInput,
+    sprite: &str,
+    mirror_sprite: Option<&str>,
+    physics: &mut PhysicsBank,
+    draw: &mut dyn BlockEntityDrawContext,
+    hidden: &[usize],
+) -> Vec<Cue> {
+    draw_bones_impl(model, layers, pose, sprite, mirror_sprite, physics, draw, None, Some(hidden))
+}
+
+fn draw_bones_impl(
+    model: &Model,
+    layers: &[ActiveLayer],
+    pose: &PoseInput,
+    sprite: &str,
+    mirror_sprite: Option<&str>,
+    physics: &mut PhysicsBank,
+    draw: &mut dyn BlockEntityDrawContext,
+    subtree: Option<&[usize]>,
+    hidden: Option<&[usize]>,
+) -> Vec<Cue> {
     let mut cues = Vec::new();
     for layer in layers {
         collect_cues(
@@ -878,7 +952,7 @@ pub fn draw_bones(
         );
     }
     let (world, visible, _) = bone_matrices(model, layers, pose, physics);
-    draw_world(model, &world, &visible, sprite, mirror_sprite, draw, subtree);
+    draw_world(model, &world, &visible, sprite, mirror_sprite, draw, subtree, hidden);
     cues
 }
 
