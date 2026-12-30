@@ -90,19 +90,28 @@ fn texture_stem(name: &str) -> &str {
 /// Moves the metadata's default texture to index 0. V3 containers store the
 /// textures alphabetically, which put auxiliary 32x32 icons such as `arrow`
 /// before the real skin (e.g. `res0` / `丰川祥子`) because `a` sorts first.
+/// When a newly imported model has no usable `default_texture` metadata, fall
+/// back to its largest texture so icon sheets never hide the real skin.
 fn prioritize_default_texture(textures: &mut Vec<Texture>, default_name: Option<&str>) {
-    let Some(want) = default_name.map(str::trim).filter(|name| !name.is_empty()) else {
-        return;
-    };
-    let want = want.trim_start_matches('#');
-    let want_stem = texture_stem(want);
-    let Some(position) = textures.iter().position(|texture| {
-        texture.name.eq_ignore_ascii_case(want)
-            || texture_stem(&texture.name).eq_ignore_ascii_case(want_stem)
-    }) else {
-        return;
-    };
-    if position > 0 {
+    let mut position = None;
+    if let Some(want) = default_name.map(str::trim).filter(|name| !name.is_empty()) {
+        let want = want.trim_start_matches('#');
+        let want_stem = texture_stem(want);
+        position = textures.iter().position(|texture| {
+            texture.name.eq_ignore_ascii_case(want)
+                || texture_stem(&texture.name).eq_ignore_ascii_case(want_stem)
+        });
+    }
+    let position = position.or_else(|| {
+        textures
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, texture)| u64::from(texture.width) * u64::from(texture.height))
+            .map(|(index, _)| index)
+    });
+    if let Some(position) = position
+        && position > 0
+    {
         textures[..=position].rotate_right(1);
     }
 }

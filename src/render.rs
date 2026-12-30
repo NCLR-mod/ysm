@@ -194,7 +194,16 @@ pub fn base_vars(pose: &PoseInput, tick: f64) -> Vec<(&'static str, f64)> {
 }
 
 fn is_parallel_name(name: &str, pre: bool) -> Option<u32> {
-    let lower = name.trim().to_ascii_lowercase();
+    let trimmed = name.trim();
+    // Animation keys are normally already lowercase; only allocate when an
+    // uppercase variant actually shows up.
+    let lower;
+    let lower = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = trimmed.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        trimmed
+    };
     let rest = if pre {
         if let Some(rest) = lower.strip_prefix("pre_parallel") {
             rest
@@ -554,10 +563,7 @@ pub fn find_bones(model: &Model, names: &[&str]) -> Vec<usize> {
         .bones
         .iter()
         .enumerate()
-        .filter(|(_, bone)| {
-            let name = bone.name.to_ascii_lowercase();
-            names.iter().any(|want| name == *want)
-        })
+        .filter(|(_, bone)| names.iter().any(|want| bone.name.eq_ignore_ascii_case(want)))
         .map(|(index, _)| index)
         .collect()
 }
@@ -623,15 +629,17 @@ fn insert_unique(map: &mut HashMap<String, Option<usize>>, key: String, index: u
 /// case-insensitive, punctuation-insensitive, and finally a unique match after
 /// dropping a trailing digit suffix (`LeftFoot` -> `LeftFoot2`). This is what
 /// lets models written with one naming convention still drive another's bones.
-struct BoneLookup<'a> {
-    exact: HashMap<&'a str, usize>,
+/// Built once per model and cached in `Model::bone_lookup`.
+#[derive(Clone, Debug)]
+pub(crate) struct BoneLookup {
+    exact: HashMap<String, usize>,
     lower: HashMap<String, Option<usize>>,
     compact: HashMap<String, Option<usize>>,
     stripped: HashMap<String, Option<usize>>,
 }
 
-impl<'a> BoneLookup<'a> {
-    fn new(model: &'a Model) -> Self {
+impl BoneLookup {
+    fn new(model: &Model) -> Self {
         let mut lookup = Self {
             exact: HashMap::with_capacity(model.bones.len()),
             lower: HashMap::with_capacity(model.bones.len()),
@@ -639,7 +647,7 @@ impl<'a> BoneLookup<'a> {
             stripped: HashMap::with_capacity(model.bones.len()),
         };
         for (index, bone) in model.bones.iter().enumerate() {
-            lookup.exact.insert(bone.name.as_str(), index);
+            lookup.exact.insert(bone.name.clone(), index);
             let lower = bone.name.to_ascii_lowercase();
             let compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
             let stripped = strip_trailing_digits(&lower).to_owned();
@@ -752,7 +760,7 @@ pub fn bone_matrices(
     // Then sample real bone channels from lowest to highest priority. Earlier
     // layers replace only the channels they set, except YSM's post-`parallel*`
     // layers whose rotations are additive on top of the base animation.
-    let lookup = BoneLookup::new(model);
+    let lookup = model.bone_lookup.get_or_init(|| BoneLookup::new(model));
     for layer in layers {
         let additive_rotation = is_additive_parallel(&layer.animation.name);
         vars.set("query.anim_time", layer.tick / 20.0);

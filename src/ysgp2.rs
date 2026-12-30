@@ -860,6 +860,7 @@ pub fn convert(chunks: &[(String, Vec<u8>)]) -> Result<(Model, AnimFile, Vec<Tex
         bones: ordered,
         roots: final_roots,
         uses_mirror: false,
+        bone_lookup: std::sync::OnceLock::new(),
     };
 
     // Animations.

@@ -41,30 +41,44 @@ pub struct Program {
     pub statements: Vec<Stmt>,
 }
 
-/// Variables visible while evaluating an expression.
+/// Variables visible while evaluating an expression. Base query values are
+/// indexed once per `Vars` instead of being linearly scanned (and re-allocated
+/// through `canonical`) on every variable read.
 pub struct Vars<'a> {
     pub values: &'a [(&'a str, f64)],
+    base: HashMap<&'a str, f64>,
     pub locals: HashMap<String, f64>,
 }
 
 impl<'a> Vars<'a> {
     pub fn new(values: &'a [(&'a str, f64)]) -> Self {
+        let mut base = HashMap::with_capacity(values.len());
+        for &(key, value) in values {
+            base.insert(key, value);
+        }
         Self {
             values,
+            base,
             locals: HashMap::new(),
         }
     }
     pub fn get(&self, name: &str) -> f64 {
-        let name = canonical(name);
-        if let Some(v) = self.locals.get(&name) {
+        if let Some(v) = self.locals.get(name) {
             return *v;
         }
-        self.values
-            .iter()
-            .find(|(key, _)| canonical(key) == name)
-            .map_or(0.0, |(_, v)| *v)
+        if let Some(v) = self.base.get(name) {
+            return *v;
+        }
+        // Callers outside the parser may still pass short aliases or mixed
+        // case; keep the fully canonical fallback for them.
+        let key = canonical(name);
+        self.locals
+            .get(&key)
+            .copied()
+            .or_else(|| self.base.get(key.as_str()).copied())
+            .unwrap_or(0.0)
     }
-    pub(crate) fn set(&mut self, name: &str, value: f64) {
+    pub fn set(&mut self, name: &str, value: f64) {
         self.locals.insert(canonical(name), value);
     }
 }
@@ -324,7 +338,7 @@ impl Parser {
                     self.expect(Token::RParen)?;
                     Ok(Expr::Call(name, args))
                 } else {
-                    Ok(Expr::Var(name))
+                    Ok(Expr::Var(canonical(&name)))
                 }
             }
             Token::LParen => {
@@ -352,7 +366,7 @@ pub fn parse(text: &str) -> Result<Program, String> {
                 parser.next();
                 parser.next();
                 let value = parser.parse_expr()?;
-                statements.push(Stmt::Assign(name, value));
+                statements.push(Stmt::Assign(canonical(&name), value));
             } else if name == "return" {
                 parser.next();
                 let value = parser.parse_expr()?;
@@ -381,7 +395,7 @@ impl Program {
             match stmt {
                 Stmt::Assign(name, expr) => {
                     let value = eval_expr(expr, vars);
-                    vars.locals.insert(canonical(name), value);
+                    vars.locals.insert(name.clone(), value);
                     last = value;
                 }
                 Stmt::Return(expr) => return eval_expr(expr, vars),
@@ -446,8 +460,18 @@ fn eval_expr(expr: &Expr, vars: &mut Vars<'_>) -> f64 {
             }
         }
         Expr::Call(name, args) => {
-            let a: Vec<f64> = args.iter().map(|arg| eval_expr(arg, vars)).collect();
-            call(name, &a)
+            // Almost every Molang call takes 0-3 arguments; use a stack buffer
+            // instead of allocating a Vec on every evaluation.
+            if args.len() <= 8 {
+                let mut values = [0.0f64; 8];
+                for (slot, arg) in args.iter().enumerate() {
+                    values[slot] = eval_expr(arg, vars);
+                }
+                call(name, &values[..args.len()])
+            } else {
+                let values: Vec<f64> = args.iter().map(|arg| eval_expr(arg, vars)).collect();
+                call(name, &values)
+            }
         }
     }
 }

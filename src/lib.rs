@@ -1555,6 +1555,20 @@ impl Hooks for Ysm {
         if active.model != model_id {
             return Flow::Continue;
         }
+        // Standard YSM does not render the world-space player body in first
+        // person unless first-person-body is explicitly enabled. Previously
+        // this path still evaluated every Molang channel and submitted every
+        // visible quad only to hide AllHead, doubling/tripling the arm's work
+        // each frame. Keep `preview_pose` updated above so the first-person
+        // arm still receives the real player pose, cancel the vanilla body,
+        // and skip the whole-model pass.
+        if event.who.local
+            && host.camera_type().is_first_person()
+            && !pref_bool(state, host, "body", false)
+        {
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
         let sprite = active.sprite.clone();
         let mirror = active.mirror.clone();
         let entry = &state.models[index];
