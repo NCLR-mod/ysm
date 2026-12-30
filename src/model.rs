@@ -580,17 +580,24 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
             }
         }
         let mut geo = geo.ok_or("V3 container has no main model")?;
-        // Legacy V3 containers store extra animations (the custom roulette's
-        // animation targets) in a separate `extra` group. Keep `main` first,
-        // then merge the extra group so roulette keys resolve.
+        // Legacy V3 containers keep weapon/hold poses in `arm` (their timelines
+        // drive variables such as `v.hold_sword`) and roulette targets in
+        // `extra`. Merge main first, then arm, then extra so every layer and
+        // roulette key resolves; existing main animations still win on clashes.
         let mut anims = AnimFile::default();
+        let mut arm_anims: Vec<(String, AnimFile)> = Vec::new();
         let mut extra_anims: Vec<(String, AnimFile)> = Vec::new();
         for (name, file) in content.anims {
             if name == "main" {
                 merge_anim_file(&mut anims, file);
+            } else if name == "arm" {
+                arm_anims.push((name, file));
             } else if name == "extra" {
                 extra_anims.push((name, file));
             }
+        }
+        for (_, file) in arm_anims {
+            merge_anim_file(&mut anims, file);
         }
         for (_, file) in extra_anims {
             merge_anim_file(&mut anims, file);
@@ -700,6 +707,7 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
 pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry, String> {
     let mut main_json: Option<Vec<u8>> = None;
     let mut anim_json: Option<Vec<u8>> = None;
+    let mut arm_anim_json: Vec<Vec<u8>> = Vec::new();
     let mut extra_anim_json: Vec<Vec<u8>> = Vec::new();
     let mut textures = Vec::new();
     for (name, bytes) in &files {
@@ -709,6 +717,8 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
             main_json = Some(bytes.clone());
         } else if base == "main.animation.json" {
             anim_json = Some(bytes.clone());
+        } else if base.ends_with(".animation.json") && base.contains("arm") {
+            arm_anim_json.push(bytes.clone());
         } else if base.ends_with(".animation.json") && base.contains("extra") {
             extra_anim_json.push(bytes.clone());
         } else if lower.ends_with(".png") {
@@ -736,6 +746,12 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
         },
         None => AnimFile::default(),
     };
+    for bytes in arm_anim_json {
+        match anim::parse(&String::from_utf8_lossy(&bytes)) {
+            Ok(arm) => merge_anim_file(&mut anims, arm),
+            Err(error) => log::warn!("ysm: arm animations of {id}: {error}"),
+        }
+    }
     for bytes in extra_anim_json {
         match anim::parse(&String::from_utf8_lossy(&bytes)) {
             Ok(extra) => merge_anim_file(&mut anims, extra),

@@ -129,6 +129,8 @@ pub struct Animation {
     /// `(tick, effect name)` cues from Bedrock `sound_effects` / `particle_effects`.
     pub sound_effects: Vec<(f64, String)>,
     pub particle_effects: Vec<(f64, String)>,
+    /// Molang statements fired at local ticks from Bedrock `timeline`.
+    pub timeline: Vec<(f64, Vec<String>)>,
     pub length: f64,
     pub looping: bool,
     pub hold: bool,
@@ -299,6 +301,47 @@ fn parse_bones(holder: &Value) -> Vec<BoneAnim> {
     out
 }
 
+/// Bedrock `timeline`: `{ "<seconds>": "expr;" | ["expr;", ...] }`.
+fn parse_timeline(holder: &Value) -> Vec<(f64, Vec<String>)> {
+    let Some(map) = holder.get("timeline").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(f64, Vec<String>)> = Vec::new();
+    for (time_key, value) in map {
+        let Ok(seconds) = time_key.parse::<f64>() else {
+            continue;
+        };
+        let mut events = Vec::new();
+        match value {
+            Value::String(text) if !text.trim().is_empty() => events.push(text.clone()),
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(text) = item.as_str() {
+                        if !text.trim().is_empty() {
+                            events.push(text.to_owned());
+                        }
+                    }
+                }
+            }
+            Value::Object(script) => {
+                for key in ["pre", "post"] {
+                    if let Some(text) = script.get(key).and_then(Value::as_str) {
+                        if !text.trim().is_empty() {
+                            events.push(text.to_owned());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !events.is_empty() {
+            out.push((seconds * 20.0, events));
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
 /// Parses an animation JSON (`main.animation.json`).
 pub fn parse(json: &str) -> Result<AnimFile, String> {
     let root: Value = serde_json::from_str(&crate::geo::strip_json_comments(json))
@@ -312,6 +355,7 @@ pub fn parse(json: &str) -> Result<AnimFile, String> {
             continue;
         }
         let bones = parse_bones(holder);
+        let timeline = parse_timeline(holder);
         let declared = holder
             .get("animation_length")
             .and_then(Value::as_f64)
@@ -327,6 +371,7 @@ pub fn parse(json: &str) -> Result<AnimFile, String> {
                             .max(bone.position.total)
                             .max(bone.scale.total)
                     })
+                    .chain(timeline.iter().map(|(at, _)| *at))
                     .fold(0.0f64, f64::max);
                 if longest <= 0.0 { 1.0e9 } else { longest }
             }
@@ -353,6 +398,7 @@ pub fn parse(json: &str) -> Result<AnimFile, String> {
                 name: name.clone(),
                 sound_effects: cues("sound_effects"),
                 particle_effects: cues("particle_effects"),
+                timeline,
                 length,
                 looping: loop_kind == LoopKind::Loop,
                 hold: loop_kind == LoopKind::Hold,

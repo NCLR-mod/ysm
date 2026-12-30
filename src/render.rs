@@ -44,6 +44,13 @@ pub struct PoseInput {
     pub has_boots: bool,
     pub using_item: bool,
     pub using_offhand: bool,
+    /// YSM main-hand hold category (`empty`, `sword`, `axe`, `bow`, ...), used to
+    /// pick the model's `hold_mainhand:<kind>` arm animation and `v.hold_sword`.
+    pub hold_kind: String,
+    /// Off-hand hold category, for `hold_offhand:<kind>`.
+    pub offhand_kind: String,
+    /// Short swing flag (main-hand sword) driving `v.swing_sword` and `swing:sword`.
+    pub swing_sword: bool,
     /// Custom Molang variables driven by the roulette's configuration forms.
     pub extra_vars: Vec<(String, f64)>,
 }
@@ -79,6 +86,9 @@ impl Default for PoseInput {
             has_boots: false,
             using_item: false,
             using_offhand: false,
+            hold_kind: String::new(),
+            offhand_kind: String::new(),
+            swing_sword: false,
             extra_vars: Vec::new(),
         }
     }
@@ -107,6 +117,8 @@ pub struct AnimMemory {
     pub controllers: Vec<controller::Runtime>,
     pub physics: PhysicsBank,
     pub last_tick: f64,
+    /// Rising-edge latch for `v.swing_sword` (one attack = one controller trigger).
+    pub swing_active: bool,
 }
 
 /// One animation playing in this frame at its own local tick.
@@ -203,6 +215,14 @@ pub fn base_vars(pose: &PoseInput, tick: f64) -> Vec<(&'static str, f64)> {
         ("ctrl.use", flag(using)),
         ("variable.yifu", 0.0),
         ("variable.neiku", 0.0),
+        // YSM's built-in MainHandHold/Swing predicates expose these to model
+        // controllers through `arm.animation.json` timelines; feed them straight
+        // from the player's actual hand so weapon controllers (千咲's
+        // player.parallel_7 etc.) work even without running every arm pose.
+        ("variable.hold_sword", flag(pose.hold_kind == "sword")),
+        // Set as a one-tick rising edge in `choose` so a controller's on_exit
+        // can clear it (otherwise every frame would re-trigger the combo).
+        ("variable.swing_sword", 0.0),
     ]
 }
 
@@ -246,7 +266,8 @@ fn parallel_layers<'a>(anims: &'a AnimFile, pre: bool) -> Vec<&'a Animation> {
         .iter()
         .filter_map(|(name, animation)| {
             let index = is_parallel_name(name, pre)?;
-            (!animation.bones.is_empty()).then_some((index, name.as_str(), animation))
+            (!animation.bones.is_empty() || !animation.timeline.is_empty())
+                .then_some((index, name.as_str(), animation))
         })
         .collect();
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
@@ -377,6 +398,36 @@ fn state_animation<'a>(anims: &'a AnimFile, pose: &PoseInput) -> Option<&'a Anim
     })
 }
 
+/// GeckoLib's `query.all_animations_finished` for one controller runtime: true
+/// once the non-looping animation(s) of its current state have reached their
+/// declared length. `Runtime::entered` and `PoseInput::age` are both in ticks.
+fn controller_animations_finished(
+    anims: &AnimFile,
+    controller: &controller::Controller,
+    runtime: &controller::Runtime,
+    age: f64,
+) -> f64 {
+    let Some(state) = controller.states.iter().find(|state| state.name == runtime.state) else {
+        return 0.0;
+    };
+    let elapsed = (age - runtime.entered).max(0.0);
+    let mut tracked = false;
+    let mut all_finished = true;
+    for entry in &state.animations {
+        let Some(animation) = anim_lookup(anims, &entry.name) else {
+            continue;
+        };
+        if animation.looping {
+            continue;
+        }
+        tracked = true;
+        if animation.length > 0.0 && elapsed + 0.01 < animation.length {
+            all_finished = false;
+        }
+    }
+    if tracked && all_finished { 1.0 } else { 0.0 }
+}
+
 fn update_controllers<'a>(
     anims: &'a AnimFile,
     controllers: &ControllerFile,
@@ -402,12 +453,12 @@ fn update_controllers<'a>(
                 memory.controllers.len() - 1
             }
         };
-        let (names, _blend) = memory.controllers[index].update(
-            controllers,
-            vars,
-            pose.age,
-            pose.walk_speed > 0.05,
-        );
+        let (names, _blend) = {
+            let runtime = &mut memory.controllers[index];
+            let finished = controller_animations_finished(anims, controller, runtime, pose.age);
+            vars.set("query.all_animations_finished", finished);
+            runtime.update(controllers, vars, pose.age, pose.walk_speed > 0.05)
+        };
         for name in names {
             if let Some(animation) = anim_lookup(anims, &name) {
                 if !out.iter().any(|existing| existing.name == animation.name) {
@@ -445,6 +496,11 @@ pub fn choose<'a>(
     vars: &mut Vars<'_>,
     _now: f64,
 ) -> Vec<ActiveLayer<'a>> {
+    let swing_edge = pose.swing_sword && !memory.swing_active;
+    memory.swing_active = pose.swing_sword;
+    if swing_edge {
+        vars.set("variable.swing_sword", 1.0);
+    }
     let mut main: Vec<&'a Animation> = update_controllers(anims, controllers, memory, vars, pose);
     if main.is_empty() {
         if let Some(animation) = state_animation(anims, pose) {
@@ -466,13 +522,46 @@ pub fn choose<'a>(
             ordered.push(animation);
         }
     }
+    // YSM's built-in hand predicates add `arm.animation.json` layers on top of
+    // the base/controller layers: `hold_mainhand:<kind>` selects the item-hold
+    // pose (and its timeline writes variables like `v.hold_sword`),
+    // `hold_offhand:<kind>` mirrors it for the second hand, and `swing:sword`
+    // plays briefly for a sword swing.
+    for (prefix, kind) in [
+        ("hold_mainhand", pose.hold_kind.as_str()),
+        ("hold_offhand", pose.offhand_kind.as_str()),
+    ] {
+        if kind.is_empty() {
+            continue;
+        }
+        let key = format!("{prefix}:{kind}");
+        if let Some(animation) = anim_lookup(anims, &key) {
+            if !ordered.iter().any(|existing| existing.name == animation.name) {
+                ordered.push(animation);
+            }
+        }
+    }
+    if pose.swing_sword {
+        if let Some(animation) = anim_lookup(anims, "swing:sword") {
+            if !ordered.iter().any(|existing| existing.name == animation.name) {
+                ordered.push(animation);
+            }
+        }
+    }
     if pose.using_item {
-        let extra = if pose.using_offhand {
-            "use_offhand"
+        let (prefix, kind) = if pose.using_offhand {
+            ("use_offhand", pose.offhand_kind.as_str())
         } else {
-            "use_mainhand"
+            ("use_mainhand", pose.hold_kind.as_str())
         };
-        if let Some(animation) = pick_first(anims, &[extra, "use_mainhand"]) {
+        let keyed = format!("{prefix}:{kind}");
+        let animation = if !kind.is_empty() {
+            anim_lookup(anims, &keyed)
+        } else {
+            None
+        }
+        .or_else(|| pick_first(anims, &[prefix, "use_mainhand"]));
+        if let Some(animation) = animation {
             if !ordered.iter().any(|existing| existing.name == animation.name) {
                 ordered.push(animation);
             }
@@ -720,6 +809,22 @@ impl BoneLookup {
     }
 }
 
+/// Runs a layer's Bedrock `timeline` statements up to its local tick. Applying
+/// events from time 0 in order makes variable assignments (v.hold_sword,
+/// v.time, hair physics inputs, ...) deterministic for a frame-sampled pose.
+fn eval_timeline(animation: &Animation, tick: f64, vars: &mut Vars<'_>) {
+    for (at, events) in &animation.timeline {
+        if *at > tick + 1.0e-4 {
+            break;
+        }
+        for expr in events {
+            if let Ok(program) = molang::parse_cached(expr) {
+                let _ = program.eval(vars);
+            }
+        }
+    }
+}
+
 /// Computes every bone's world matrix for the active animation layers, their
 /// visibility (scale-zero bones and their descendants are hidden), and the
 /// primary tick. Shared by world rendering, first-person overlays and the
@@ -734,6 +839,13 @@ pub fn bone_matrices(
     let values = base_vars(pose, primary_tick);
     let mut vars = Vars::new(&values);
     apply_extra_vars(&mut vars, pose);
+    // Timelines run before physics so model-authored physics variables (千咲's
+    // parallel1/2/3 hair Molang, etc.) are visible to the spring solver.
+    for layer in layers {
+        vars.set("query.anim_time", layer.tick / 20.0);
+        vars.set("query.state_time", layer.tick / 20.0);
+        eval_timeline(layer.animation, layer.tick, &mut vars);
+    }
     if !physics.is_empty() {
         let stepped = physics.step_at_age(&|name| vars.get(name), pose.age);
         for (name, value) in stepped {

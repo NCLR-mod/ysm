@@ -134,6 +134,10 @@ struct State {
     y_hold_start: Option<u64>,
     y_hold_fired: bool,
     y_click_pending: bool,
+    /// Last sampled local attack charge and the millis until which an attack
+    /// swing (for `v.swing_sword` / `swing:sword`) is considered active.
+    swing_prev_strength: f32,
+    swing_until: u64,
     /// Two-pool cache occupancy and the last maintenance timestamp.
     cache_stats: storage::CacheStats,
     last_cache_sweep: u64,
@@ -240,6 +244,8 @@ impl Default for State {
             y_hold_start: None,
             y_hold_fired: false,
             y_click_pending: false,
+            swing_prev_strength: 0.0,
+            swing_until: 0,
             cache_stats: storage::CacheStats::default(),
             last_cache_sweep: 0,
             tab: 0,
@@ -299,6 +305,48 @@ fn choose_with_override<'a>(
     render::choose(&entry.anims, &entry.controllers, memory, pose, vars, now)
 }
 
+/// Maps an item's registry id to YSM's `InnerClassify.getItemType` hold
+/// category (`sword`, `axe`, `bow`, ...). Empty hand is `empty`; items with no
+/// special hold pose return `""` (the arm animation is simply not added).
+fn item_hold_kind(id: &str) -> &'static str {
+    let lower = id.to_ascii_lowercase();
+    let name = lower.rsplit(':').next().unwrap_or(lower.as_str());
+    if name == "air" {
+        return "empty";
+    }
+    if name == "sword" || name.ends_with("_sword") {
+        return "sword";
+    }
+    if name.ends_with("_axe") {
+        return "axe";
+    }
+    if name.ends_with("_pickaxe") {
+        return "pickaxe";
+    }
+    if name.ends_with("_shovel") {
+        return "shovel";
+    }
+    if name.ends_with("_hoe") {
+        return "hoe";
+    }
+    if name == "bow" {
+        return "bow";
+    }
+    if name == "crossbow" {
+        return "crossbow";
+    }
+    if name == "shield" || name.ends_with("_shield") {
+        return "shield";
+    }
+    if name == "trident" {
+        return "spear";
+    }
+    if name == "fishing_rod" || name.ends_with("_fishing_rod") {
+        return "fishing_rod";
+    }
+    ""
+}
+
 /// Builds the full pose/state snapshot for a rendered player from the render
 /// event's MobRender plus the client's entity, living and equipment queries.
 fn player_pose(host: &dyn ClientHost, player: &mod_api::MobRender<'_>) -> render::PoseInput {
@@ -335,6 +383,14 @@ fn player_pose(host: &dyn ClientHost, player: &mod_api::MobRender<'_>) -> render
         pose.has_chest_plate = living.equipment(host, EquipmentSlot::Chest).is_some();
         pose.has_leggings = living.equipment(host, EquipmentSlot::Legs).is_some();
         pose.has_boots = living.equipment(host, EquipmentSlot::Feet).is_some();
+        pose.hold_kind = match living.equipment(host, EquipmentSlot::MainHand) {
+            Some(stack) => item_hold_kind(&stack.item().id(host)).to_owned(),
+            None => "empty".to_owned(),
+        };
+        pose.offhand_kind = match living.equipment(host, EquipmentSlot::OffHand) {
+            Some(stack) => item_hold_kind(&stack.item().id(host)).to_owned(),
+            None => "empty".to_owned(),
+        };
         let remaining = living.item_use_remaining(host).unwrap_or(0);
         pose.using_item = remaining > 0;
     }
@@ -2777,6 +2833,21 @@ impl Hooks for Ysm {
             let fired = with_state(|s| s.pose_debug.is_some());
             log::info!("ysm tick: alive, render_hook_fired={fired}");
         }
+        // Track the local player's attack charge: an attack resets it in one
+        // tick, which is our only client-visible "swinging" signal for YSM's
+        // `swing:sword` / `v.swing_sword` combo animations.
+        if host.playing() {
+            if let Some(strength) = host.local_attack_strength_scale(0.0) {
+                with_state(|state| {
+                    if state.swing_prev_strength > 0.25
+                        && strength + 0.08 < state.swing_prev_strength
+                    {
+                        state.swing_until = now.saturating_add(250);
+                    }
+                    state.swing_prev_strength = strength;
+                });
+            }
+        }
         // The menu's model preview: (re)raster the selected model's current
         // animation frame into the GUI atlas while the menu is open, free it
         // when the menu closes. All the work runs here — in the tick, never
@@ -2807,10 +2878,6 @@ impl Hooks for Ysm {
             with_state(|state| {
                 state.quick_menu = false;
                 state.preview_last = 0;
-                state.y_down_seen = false;
-                state.y_hold_start = None;
-                state.y_hold_fired = false;
-                state.y_click_pending = false;
                 state.ring_config = None;
                 state.ring_config_scroll = 0.0;
                 state.ring_drag = None;
@@ -3155,6 +3222,11 @@ impl Hooks for Ysm {
         }
         let player = event.player;
         let mut pose = player_pose(host, &player);
+        if event.who.local {
+            let now = host.millis();
+            let until = with_state(|state| state.swing_until);
+            pose.swing_sword = now < until && pose.hold_kind == "sword";
+        }
         let mut guard = STATE.lock().unwrap_or_else(|error| error.into_inner());
         let Some(state) = guard.as_mut() else {
             return Flow::Continue;

@@ -882,6 +882,7 @@ pub fn convert(chunks: &[(String, Vec<u8>)]) -> Result<(Model, AnimFile, Vec<Tex
                 Animation {
                     sound_effects: Vec::new(),
                     particle_effects: Vec::new(),
+                    timeline: Vec::new(),
                     name: raw.name.clone(),
                     length: raw.length,
                     looping: raw.looping,
