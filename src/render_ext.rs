@@ -29,22 +29,25 @@ fn active<'a>(models: &'a [ModelEntry], active: &Option<crate::ActiveTextures>) 
 /// a handle, so the pose comes from the world render's latest diagnostics when
 /// available and otherwise falls back to a clock-driven idle.
 pub fn player_pose(host: &dyn ClientHost, state: &crate::State) -> PoseInput {
-    if let Some(pose) = state.preview_pose.as_ref() {
-        return pose.clone();
-    }
-    let (age, walk_speed, on_ground) = state
-        .pose_debug
-        .as_ref()
-        .map_or((host.millis() as f64 / 50.0, 0.0, true), |&(age, speed, ground, ..)| {
-            (age, speed, ground)
-        });
-    PoseInput {
-        age,
-        walk_speed,
-        walk_position: (age * f64::from(walk_speed)) as f32,
-        on_ground,
-        ..PoseInput::default()
-    }
+    let mut pose = if let Some(pose) = state.preview_pose.as_ref() {
+        pose.clone()
+    } else {
+        let (age, walk_speed, on_ground) = state
+            .pose_debug
+            .as_ref()
+            .map_or((host.millis() as f64 / 50.0, 0.0, true), |&(age, speed, ground, ..)| {
+                (age, speed, ground)
+            });
+        PoseInput {
+            age,
+            walk_speed,
+            walk_position: (age * f64::from(walk_speed)) as f32,
+            on_ground,
+            ..PoseInput::default()
+        }
+    };
+    pose.extra_vars = crate::extra_vars_for_state(state);
+    pose
 }
 
 /// Picks the animation layers for an overlay using the same controller,
@@ -63,6 +66,7 @@ fn choose_animation<'a>(
     }
     let values = render::base_vars(pose, pose.age - memory.start);
     let mut vars = molang::Vars::new(&values);
+    render::apply_extra_vars(&mut vars, pose);
     render::choose(&entry.anims, &entry.controllers, memory, pose, &mut vars, now)
 }
 

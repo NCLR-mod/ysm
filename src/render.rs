@@ -44,6 +44,8 @@ pub struct PoseInput {
     pub has_boots: bool,
     pub using_item: bool,
     pub using_offhand: bool,
+    /// Custom Molang variables driven by the roulette's configuration forms.
+    pub extra_vars: Vec<(String, f64)>,
 }
 
 impl Default for PoseInput {
@@ -77,7 +79,18 @@ impl Default for PoseInput {
             has_boots: false,
             using_item: false,
             using_offhand: false,
+            extra_vars: Vec::new(),
         }
+    }
+}
+
+/// Applies the model configuration form values to a Molang variable table.
+pub fn apply_extra_vars(vars: &mut Vars<'_>, pose: &PoseInput) {
+    for (name, value) in &pose.extra_vars {
+        if name.is_empty() {
+            continue;
+        }
+        vars.set(name, *value);
     }
 }
 
@@ -720,6 +733,7 @@ pub fn bone_matrices(
     let primary_tick = layers.first().map_or(0.0, |layer| layer.tick);
     let values = base_vars(pose, primary_tick);
     let mut vars = Vars::new(&values);
+    apply_extra_vars(&mut vars, pose);
     if !physics.is_empty() {
         let stepped = physics.step_at_age(&|name| vars.get(name), pose.age);
         for (name, value) in stepped {
@@ -760,6 +774,8 @@ pub fn bone_matrices(
     // Then sample real bone channels from lowest to highest priority. Earlier
     // layers replace only the channels they set, except YSM's post-`parallel*`
     // layers whose rotations are additive on top of the base animation.
+    // Config-form variables override defaults assigned by the model itself.
+    apply_extra_vars(&mut vars, pose);
     let lookup = model.bone_lookup.get_or_init(|| BoneLookup::new(model));
     for layer in layers {
         let additive_rotation = is_additive_parallel(&layer.animation.name);
@@ -983,6 +999,7 @@ pub fn draw(
 pub fn eval_condition(expr: &str, pose: &PoseInput, tick: f64) -> bool {
     let values = base_vars(pose, tick);
     let mut vars = Vars::new(&values);
+    apply_extra_vars(&mut vars, pose);
     let normalized = expr
         .replace("q.", "query.")
         .replace("v.", "variable.")

@@ -9,7 +9,7 @@ use crate::anim::{AnimFile, Animation, BoneAnim, Channel, Easing, Frame, ValueSo
 use crate::controller::{Controller, ControllerFile, State, Transition};
 use crate::geo::{Bone, Cube, Model, Quad};
 use crate::molang;
-use crate::model::Texture;
+use crate::model::{RouletteButton, RouletteClassify, RouletteData, RouletteEntry, RouletteForm, Texture};
 
 /// One Molang value of a keyframe vector.
 #[derive(Clone)]
@@ -350,6 +350,7 @@ pub struct Meta {
     pub height_scale: f32,
     pub free: bool,
     pub default_texture: String,
+    pub roulette: RouletteData,
 }
 
 /// One parsed geometry: bones in render order plus the scales from the model header.
@@ -648,41 +649,62 @@ fn parse_ysm_json(reader: &mut Reader<'_>, format: u32) -> Result<Meta, String> 
     meta.height_scale = reader.f32()?;
     let extra = reader.u32()?;
     for _ in 0..extra {
-        reader.string()?;
-        reader.string()?;
+        meta.roulette.entries.push(RouletteEntry {
+            key: reader.string()?,
+            label: reader.string()?,
+        });
     }
     if format > 9 {
         let buttons = reader.u32()?;
         for _ in 0..buttons {
-            reader.string()?; // id
-            reader.string()?; // name
+            let id = reader.string()?;
+            let name = reader.string()?;
             let sound = reader.string()?;
-            let _ = sound;
-            let forms = reader.u32()?;
-            for _ in 0..forms {
-                reader.string()?; // type
-                reader.string()?; // title
-                reader.string()?; // description
-                reader.string()?; // value
+            let form_count = reader.u32()?;
+            let mut forms = Vec::with_capacity(form_count as usize);
+            for _ in 0..form_count {
+                let kind = reader.string()?;
+                let title = reader.string()?;
+                let description = reader.string()?;
+                let value = reader.string()?;
                 let step = reader.f32()?;
                 let min = reader.f32()?;
                 let max = reader.f32()?;
-                let _ = (step, min, max);
-                let labels = reader.u32()?;
-                for _ in 0..labels {
-                    reader.string()?;
-                    reader.string()?;
+                let label_count = reader.u32()?;
+                let mut labels = Vec::with_capacity(label_count as usize);
+                for _ in 0..label_count {
+                    labels.push((reader.string()?, reader.string()?));
                 }
+                forms.push(RouletteForm {
+                    kind,
+                    title,
+                    description,
+                    value,
+                    step,
+                    min,
+                    max,
+                    labels,
+                });
             }
+            meta.roulette.buttons.push(RouletteButton {
+                id,
+                name,
+                sound,
+                forms,
+            });
         }
-        let classify = reader.u32()?;
-        for _ in 0..classify {
-            reader.string()?; // id
-            let entries = reader.u32()?;
-            for _ in 0..entries {
-                reader.string()?;
-                reader.string()?;
+        let classify_count = reader.u32()?;
+        for _ in 0..classify_count {
+            let id = reader.string()?;
+            let entry_count = reader.u32()?;
+            let mut entries = Vec::with_capacity(entry_count as usize);
+            for _ in 0..entry_count {
+                entries.push(RouletteEntry {
+                    key: reader.string()?,
+                    label: reader.string()?,
+                });
             }
+            meta.roulette.classify.push(RouletteClassify { id, entries });
         }
     }
     meta.default_texture = reader.string()?;
@@ -1118,9 +1140,7 @@ fn parse_legacy(reader: &mut Reader<'_>, format: u32) -> Result<V3Content, Strin
             continue;
         }
         let anim = parse_animations(reader, format)?;
-        if animation_model_name_legacy(model_id) == "main" {
-            anims.push(("main".to_owned(), anim));
-        }
+        anims.push((animation_model_name_legacy(model_id), anim));
     }
 
     if format > 9 {
@@ -1356,6 +1376,9 @@ fn merge_meta(mut base: Meta, newer: Meta) -> Meta {
     }
     if !newer.default_texture.is_empty() {
         base.default_texture = newer.default_texture;
+    }
+    if !newer.roulette.is_empty() {
+        base.roulette = newer.roulette;
     }
     base.free = newer.free;
     base

@@ -11,6 +11,63 @@ pub struct Texture {
     pub rgba: Option<Vec<u8>>,
 }
 
+/// One entry of the model's custom animation wheel (`ysm.json`
+/// `properties.extra_animation`). `key` is the animation name (or a `#...`
+/// special key: `#return`, `#classify`, `#config_button`), `label` is the
+/// display text (may contain legacy `§` formatting codes).
+#[derive(Default, Clone)]
+pub struct RouletteEntry {
+    pub key: String,
+    pub label: String,
+}
+
+#[derive(Default, Clone)]
+pub struct RouletteForm {
+    pub kind: String,
+    pub title: String,
+    pub description: String,
+    /// Molang variable/expression this form reads and writes.
+    pub value: String,
+    pub step: f32,
+    pub min: f32,
+    pub max: f32,
+    /// Radio labels: (display name, Molang instruction executed on click).
+    pub labels: Vec<(String, String)>,
+}
+
+#[derive(Default, Clone)]
+pub struct RouletteButton {
+    pub id: String,
+    pub name: String,
+    pub sound: String,
+    pub forms: Vec<RouletteForm>,
+}
+
+#[derive(Default, Clone)]
+pub struct RouletteClassify {
+    pub id: String,
+    pub entries: Vec<RouletteEntry>,
+}
+
+#[derive(Default, Clone)]
+pub struct RouletteData {
+    pub entries: Vec<RouletteEntry>,
+    pub buttons: Vec<RouletteButton>,
+    pub classify: Vec<RouletteClassify>,
+}
+
+impl RouletteData {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.classify.is_empty() && self.buttons.is_empty()
+    }
+    pub fn button(&self, id: &str) -> Option<&RouletteButton> {
+        self.buttons.iter().find(|button| button.id == id)
+    }
+    pub fn classification(&self, id: &str) -> Option<&RouletteClassify> {
+        self.classify.iter().find(|classify| classify.id == id)
+    }
+}
+
 pub struct ModelEntry {
     pub id: String,
     pub display: String,
@@ -23,6 +80,134 @@ pub struct ModelEntry {
     pub textures: Vec<Texture>,
     pub controllers: crate::controller::ControllerFile,
     pub physics: crate::physics::PhysicsBank,
+    /// Original YSM custom roulette (`extra_animation` / classifications /
+    /// config buttons) parsed from the manifest.
+    pub roulette: RouletteData,
+}
+
+fn parse_extra_entries(value: &serde_json::Value) -> Vec<RouletteEntry> {
+    let mut entries = Vec::new();
+    if let Some(map) = value.as_object() {
+        for (key, label) in map {
+            let label = label.as_str().unwrap_or(key.as_str()).to_owned();
+            entries.push(RouletteEntry {
+                key: key.clone(),
+                label,
+            });
+        }
+    }
+    entries
+}
+
+fn parse_roulette_properties(properties: &serde_json::Value) -> RouletteData {
+    let mut data = RouletteData::default();
+    if let Some(extra) = properties.get("extra_animation") {
+        data.entries = parse_extra_entries(extra);
+    }
+    let mut push_button = |id: &str, button: &serde_json::Value| {
+        let mut parsed = RouletteButton {
+            id: id.to_owned(),
+            name: button
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(id)
+                .to_owned(),
+            sound: button
+                .get("sound")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            forms: Vec::new(),
+        };
+        if let Some(forms) = button.get("config_forms").and_then(serde_json::Value::as_array) {
+            for form in forms {
+                let mut labels = Vec::new();
+                if let Some(map) = form.get("labels").and_then(serde_json::Value::as_object) {
+                    for (name, action) in map {
+                        labels.push((
+                            name.clone(),
+                            action.as_str().unwrap_or("").to_owned(),
+                        ));
+                    }
+                } else if let Some(array) = form.get("labels").and_then(serde_json::Value::as_array) {
+                    for item in array {
+                        let name = item
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let action = item
+                            .get("value")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        labels.push((name, action));
+                    }
+                }
+                parsed.forms.push(RouletteForm {
+                    kind: form.get("type").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+                    title: form.get("title").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+                    description: form
+                        .get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    value: form.get("value").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+                    step: form.get("step").and_then(serde_json::Value::as_f64).unwrap_or(1.0) as f32,
+                    min: form.get("min").and_then(serde_json::Value::as_f64).unwrap_or(0.0) as f32,
+                    max: form.get("max").and_then(serde_json::Value::as_f64).unwrap_or(100.0) as f32,
+                    labels,
+                });
+            }
+        }
+        data.buttons.push(parsed);
+    };
+    match properties.get("extra_animation_buttons") {
+        Some(serde_json::Value::Array(buttons)) => {
+            for button in buttons {
+                let id = button.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
+                push_button(id, button);
+            }
+        }
+        Some(serde_json::Value::Object(buttons)) => {
+            for (id, button) in buttons {
+                push_button(id, button);
+            }
+        }
+        _ => {}
+    }
+    let mut push_classify = |id: &str, item: &serde_json::Value| {
+        let entries = item
+            .get("extra_animation")
+            .or_else(|| item.get("animations"))
+            .map(parse_extra_entries)
+            .unwrap_or_default();
+        data.classify.push(RouletteClassify {
+            id: id.to_owned(),
+            entries,
+        });
+    };
+    match properties.get("extra_animation_classify") {
+        Some(serde_json::Value::Array(classify)) => {
+            for item in classify {
+                let id = item.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
+                push_classify(id, item);
+            }
+        }
+        Some(serde_json::Value::Object(classify)) => {
+            for (id, item) in classify {
+                push_classify(id, item);
+            }
+        }
+        _ => {}
+    }
+    data
+}
+
+fn assign_roulette(dst: &mut RouletteData, src: RouletteData) {
+    if !src.entries.is_empty() || !src.classify.is_empty() || !src.buttons.is_empty() {
+        *dst = src;
+    }
 }
 
 /// Extracts animation controllers, spring physics and manifest metadata from
@@ -32,6 +217,7 @@ pub fn attach_extras(
     geo: &mut Model,
     controllers: &mut crate::controller::ControllerFile,
     physics: &mut crate::physics::PhysicsBank,
+    roulette: &mut RouletteData,
 ) {
     for (name, bytes) in files {
         let lower = name.to_ascii_lowercase();
@@ -70,6 +256,8 @@ pub fn attach_extras(
                         *physics = bank;
                     }
                 }
+                let properties = value.get("properties").unwrap_or(&value);
+                assign_roulette(roulette, parse_roulette_properties(properties));
             }
         }
     }
@@ -339,6 +527,15 @@ pub fn decode_image(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     decode_png(bytes)
 }
 
+/// Merges an extra animation group into the primary `AnimFile`. Existing
+/// entries win so a model's main animations are never replaced by an extra
+/// group that happens to reuse a name.
+fn merge_anim_file(target: &mut AnimFile, source: AnimFile) {
+    for (name, animation) in source.animations {
+        target.animations.entry(name).or_insert(animation);
+    }
+}
+
 /// Decrypts a `.ysm` file and builds a model entry from its `main.json`, `main.animation.json`
 /// and `*.png` textures. `arm.json`/`arm.animation.json` are kept as files but not rendered yet.
 pub fn load_ysm(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
@@ -383,12 +580,22 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
             }
         }
         let mut geo = geo.ok_or("V3 container has no main model")?;
-        let anims = content
-            .anims
-            .into_iter()
-            .find(|(name, _)| name == "main")
-            .map(|(_, file)| file)
-            .unwrap_or_default();
+        // Legacy V3 containers store extra animations (the custom roulette's
+        // animation targets) in a separate `extra` group. Keep `main` first,
+        // then merge the extra group so roulette keys resolve.
+        let mut anims = AnimFile::default();
+        let mut extra_anims: Vec<(String, AnimFile)> = Vec::new();
+        for (name, file) in content.anims {
+            if name == "main" {
+                merge_anim_file(&mut anims, file);
+            } else if name == "extra" {
+                extra_anims.push((name, file));
+            }
+        }
+        for (_, file) in extra_anims {
+            merge_anim_file(&mut anims, file);
+        }
+        let mut roulette = content.meta.roulette;
         for texture in &mut textures {
             if texture.rgba.is_some() {
                 continue; // raw RGBA parsed straight from the container
@@ -426,7 +633,7 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
         }
         let mut controllers = crate::controller::ControllerFile::default();
         let mut physics = crate::physics::PhysicsBank::default();
-        attach_extras(&container.files, &mut geo, &mut controllers, &mut physics);
+        attach_extras(&container.files, &mut geo, &mut controllers, &mut physics, &mut roulette);
         controllers.controllers.extend(content.controllers.controllers);
         let display = if geo.name.is_empty() {
             id.to_owned()
@@ -443,6 +650,7 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
             textures,
             controllers,
             physics,
+            roulette,
         });
     }
     if container.version == 4 {
@@ -463,7 +671,8 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
         prioritize_default_texture(&mut textures, default_texture.as_deref());
         let mut controllers = crate::controller::ControllerFile::default();
         let mut physics = crate::physics::PhysicsBank::default();
-        attach_extras(&container.files, &mut geo, &mut controllers, &mut physics);
+        let mut roulette = RouletteData::default();
+        attach_extras(&container.files, &mut geo, &mut controllers, &mut physics, &mut roulette);
         let display = if geo.name.is_empty() {
             id.to_owned()
         } else {
@@ -479,6 +688,7 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
             textures,
             controllers: controllers,
             physics: physics,
+            roulette,
         });
     }
     return load_files(id, container.files);
@@ -490,6 +700,7 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
 pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry, String> {
     let mut main_json: Option<Vec<u8>> = None;
     let mut anim_json: Option<Vec<u8>> = None;
+    let mut extra_anim_json: Vec<Vec<u8>> = Vec::new();
     let mut textures = Vec::new();
     for (name, bytes) in &files {
         let lower = name.to_ascii_lowercase();
@@ -498,6 +709,8 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
             main_json = Some(bytes.clone());
         } else if base == "main.animation.json" {
             anim_json = Some(bytes.clone());
+        } else if base.ends_with(".animation.json") && base.contains("extra") {
+            extra_anim_json.push(bytes.clone());
         } else if lower.ends_with(".png") {
             match png_size(bytes) {
                 Ok((width, height)) => textures.push(Texture {
@@ -513,7 +726,7 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
     }
     let main_json = main_json.ok_or("container has no main.json")?;
     let mut geo = geo::parse(&String::from_utf8_lossy(&main_json))?;
-    let anims = match anim_json {
+    let mut anims = match anim_json {
         Some(bytes) => match anim::parse(&String::from_utf8_lossy(&bytes)) {
             Ok(anims) => anims,
             Err(error) => {
@@ -523,9 +736,16 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
         },
         None => AnimFile::default(),
     };
+    for bytes in extra_anim_json {
+        match anim::parse(&String::from_utf8_lossy(&bytes)) {
+            Ok(extra) => merge_anim_file(&mut anims, extra),
+            Err(error) => log::warn!("ysm: extra animations of {id}: {error}"),
+        }
+    }
     let mut controllers = crate::controller::ControllerFile::default();
     let mut physics = crate::physics::PhysicsBank::default();
-    attach_extras(&files, &mut geo, &mut controllers, &mut physics);
+    let mut roulette = RouletteData::default();
+    attach_extras(&files, &mut geo, &mut controllers, &mut physics, &mut roulette);
     textures.sort_by(|a, b| a.name.cmp(&b.name));
     let default_texture = default_texture_from_files(&files);
     prioritize_default_texture(&mut textures, default_texture.as_deref());
@@ -544,5 +764,6 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
         textures,
         controllers,
         physics,
+        roulette,
     })
 }

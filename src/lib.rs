@@ -139,7 +139,23 @@ struct State {
     last_cache_sweep: u64,
     /// Active menu tab: 0 models, 1 settings, 2 animation roulette, 3 debug, 4 extra parts.
     tab: u8,
-    roulette_index: usize,
+    /// Original YSM roulette navigation: classification path (empty = root)
+    /// and one page index per level (root has slot 0).
+    ring_path: Vec<String>,
+    ring_pages: Vec<usize>,
+    /// Config button id whose forms are open in the right column, plus scroll.
+    ring_config: Option<String>,
+    ring_config_scroll: f32,
+    /// Active range slider being dragged: (config button id, form index).
+    ring_drag: Option<(String, usize)>,
+    /// Original roulette "锁定：开/关" toggle (moving interrupts the played
+    /// roulette animation while unlocked).
+    roulette_locked: bool,
+    /// The current animation override came from the roulette wheel rather than
+    /// the model picker's action list.
+    roulette_anim: bool,
+    /// Config form variable values per model id (canonical `variable.xxx`).
+    config_values: HashMap<String, HashMap<String, f64>>,
     /// Recorded physics snapshots (one JSON line per sample) for offline review.
     physics_frames: Vec<String>,
     last_physics_record: u64,
@@ -166,6 +182,7 @@ impl ysm_commands::CommandState for State {
         self.texture_index = texture;
         self.settings.insert("enabled".to_owned(), true);
         self.anim_override = None;
+        self.roulette_anim = false;
         self.dirty = true;
     }
     fn mark_reload(&mut self) {
@@ -226,7 +243,14 @@ impl Default for State {
             cache_stats: storage::CacheStats::default(),
             last_cache_sweep: 0,
             tab: 0,
-            roulette_index: 0,
+            ring_path: Vec::new(),
+            ring_pages: vec![0],
+            ring_config: None,
+            ring_config_scroll: 0.0,
+            ring_drag: None,
+            roulette_locked: false,
+            roulette_anim: false,
+            config_values: HashMap::new(),
             physics_frames: Vec::new(),
             last_physics_record: 0,
             signature_status: None,
@@ -243,6 +267,18 @@ fn pref_bool(state: &State, host: &dyn ClientHost, key: &str, default: bool) -> 
         .copied()
         .or_else(|| host.setting_bool(key))
         .unwrap_or(default)
+}
+
+/// Molang variables set by the active model's roulette config forms.
+pub(crate) fn extra_vars_for_state(state: &State) -> Vec<(String, f64)> {
+    let Some(id) = state.selected.as_deref() else {
+        return Vec::new();
+    };
+    state
+        .config_values
+        .get(id)
+        .map(|values| values.iter().map(|(k, v)| (k.clone(), *v)).collect())
+        .unwrap_or_default()
 }
 
 /// Picks the animation layers for a frame, honouring the roulette's manual
@@ -389,6 +425,7 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
         let memory = state.anims.entry(2).or_default();
         let values = render::base_vars(&pose, pose.age - memory.start);
         let mut vars = crate::molang::Vars::new(&values);
+        render::apply_extra_vars(&mut vars, &pose);
         let animation = choose_with_override(
             entry,
             memory,
@@ -543,7 +580,8 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
                     }
                 }
             }
-            let pose = render_ext::player_pose(&*host, state);
+            let mut pose = render_ext::player_pose(&*host, state);
+            pose.extra_vars.clear();
             let entry = &state.models[index];
             let texture = &entry.textures[texture_index];
             let rgba = texture
@@ -1361,117 +1399,746 @@ fn draw_pager(
     );
 }
 
-/// Geometry of the radial animation menu opened by holding Y. Shared by the
-/// renderer and the click hit-test so sectors and buttons always line up.
+// ---------------------------------------------------------------------------
+// Original YSM animation roulette (`AnimationRouletteScreen`)
+//
+// Replicates the 1.20 YSM wheel 1:1 in GUI-pixel coordinates: eight straight
+// trapezoid fan sectors, translucent black fill with a gold hover highlight
+// (radius 105 → 115), cyan inner wedges with a gold ⚙ for config entries,
+// the center `锁定：开/关` toggle, the path / pager / 返回 column on the right,
+// and the scrollable range / checkbox / radio config forms.
+// ---------------------------------------------------------------------------
+
+const RING_BUTTON_BG: u32 = 0xFF_43_42_42;
+const RING_SELECT_BG: u32 = 0xFF_1E_90_FF;
+const RING_TEXT: u32 = 0xFF_F3_EF_E0;
+const RING_GOLD: u32 = 0xFF_FF_AA_00;
+const RING_AQUA: u32 = 0xFF_55_FF_FF;
+
+/// Geometry shared by rendering and hit-testing. `x`/`y` are the wheel center
+/// in screen pixels (original `width / 2 - 70`, `height / 2 - 8`); all other
+/// coordinates below are in the original's unscaled GUI pixels relative to it.
+#[derive(Clone, Copy)]
 struct RingLayout {
-    cx: f32,
-    cy: f32,
-    r_inner: f32,
-    r_outer: f32,
-    close: [f32; 4],
-    parts: [f32; 4],
-    settings: [f32; 4],
-    prev: [f32; 4],
-    next: [f32; 4],
+    scale: f32,
+    x: f32,
+    y: f32,
 }
 
 fn ring_layout(width: f32, height: f32) -> RingLayout {
-    let cx = width / 2.0;
-    let cy = height / 2.0;
-    let r_outer = (width.min(height) * 0.36).clamp(120.0, 230.0);
-    let r_inner = r_outer * 0.56;
-    let footer_y = (cy + r_outer + 18.0).min(height - 38.0);
+    // Typical screens (>= 410x224) keep the original 1:1 scale; smaller
+    // windows shrink proportionally so the right column stays on-screen.
+    let scale = 1.0_f32
+        .min(((width / 2.0 - 2.0) / 200.0).max(0.45))
+        .min(((height / 2.0 - 2.0) / 110.0).max(0.45));
     RingLayout {
-        cx,
-        cy,
-        r_inner,
-        r_outer,
-        close: [width - 76.0, 14.0, 62.0, 24.0],
-        parts: [14.0, 14.0, 58.0, 22.0],
-        settings: [78.0, 14.0, 58.0, 22.0],
-        prev: [cx - 132.0, footer_y, 76.0, 24.0],
-        next: [cx + 56.0, footer_y, 76.0, 24.0],
+        scale,
+        x: (width / 2.0 - 70.0 * scale).floor(),
+        y: (height / 2.0 - 8.0 * scale).floor(),
     }
 }
 
-fn ring_vertex(x: f32, y: f32, argb: u32) -> mod_api::GuiVertex {
-    mod_api::GuiVertex { pos: [x, y], argb }
-}
-
-/// Filled disc approximated with a triangle fan.
-fn draw_disc(draw: &mut dyn mod_api::DrawContext, cx: f32, cy: f32, radius: f32, argb: u32) {
-    let segments = 48usize;
-    let mut triangles = Vec::with_capacity(segments);
-    let mut previous = [cx + radius, cy];
-    for step in 1..=segments {
-        let angle = std::f32::consts::TAU * step as f32 / segments as f32;
-        let next = [cx + radius * angle.cos(), cy + radius * angle.sin()];
-        triangles.push([
-            ring_vertex(cx, cy, argb),
-            ring_vertex(previous[0], previous[1], argb),
-            ring_vertex(next[0], next[1], argb),
-        ]);
-        previous = next;
+impl RingLayout {
+    fn rect(&self, bx: f32, by: f32, bw: f32, bh: f32) -> [f32; 4] {
+        [
+            self.x + bx * self.scale,
+            self.y + by * self.scale,
+            bw * self.scale,
+            bh * self.scale,
+        ]
     }
-    draw.triangles(&triangles);
+    fn prev(&self) -> [f32; 4] { self.rect(125.0, -102.0, 30.0, 30.0) }
+    fn next(&self) -> [f32; 4] { self.rect(240.0, -102.0, 30.0, 30.0) }
+    fn return_button(&self) -> [f32; 4] { self.rect(125.0, -70.0, 145.0, 22.0) }
+    fn lock_button(&self) -> [f32; 4] { self.rect(-20.0, -10.0, 40.0, 20.0) }
+    fn page_box(&self) -> [f32; 4] { self.rect(157.0, -87.0, 81.0, 15.0) }
+    fn scroll_up(&self) -> [f32; 4] { self.rect(242.0, -46.0, 28.0, 60.0) }
+    fn scroll_down(&self) -> [f32; 4] { self.rect(242.0, 50.0, 28.0, 60.0) }
+    fn config_clip(&self) -> [f32; 4] { self.rect(120.0, -46.0, 125.0, 156.0) }
 }
 
-/// One annular sector of the ring menu, from `a0` to `a1` radians.
-fn draw_ring_sector(
+#[derive(Clone, Copy)]
+struct StyledChar {
+    ch: char,
+    color: u32,
+    bold: bool,
+}
+
+fn mc_code_color(code: char) -> Option<u32> {
+    let rgb: u32 = match code.to_ascii_lowercase() {
+        '0' => 0x00_00_00,
+        '1' => 0x00_00_AA,
+        '2' => 0x00_AA_00,
+        '3' => 0x00_AA_AA,
+        '4' => 0xAA_00_00,
+        '5' => 0xAA_00_AA,
+        '6' => 0xFF_AA_00,
+        '7' => 0xAA_AA_AA,
+        '8' => 0x55_55_55,
+        '9' => 0x55_55_FF,
+        'a' => 0x55_FF_55,
+        'b' => 0x55_FF_FF,
+        'c' => 0xFF_55_55,
+        'd' => 0xFF_55_FF,
+        'e' => 0xFF_FF_55,
+        'f' => 0xFF_FF_FF,
+        _ => return None,
+    };
+    Some(0xFF_00_00_00 | rgb)
+}
+
+/// Strips legacy `§` formatting codes for width measurement and fallback text.
+fn plain_mc_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '§' {
+            let _ = chars.next();
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Parses Minecraft legacy `§` colour/bold codes into styled characters.
+fn styled_mc_chars(text: &str, default_color: u32, force_color: Option<u32>) -> Vec<StyledChar> {
+    let mut color = force_color.unwrap_or(default_color);
+    let mut bold = false;
+    let mut out = Vec::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '§' {
+            let Some(code) = chars.next() else { break };
+            let lower = code.to_ascii_lowercase();
+            if let Some(parsed) = mc_code_color(lower) {
+                color = force_color.unwrap_or(parsed);
+            } else {
+                match lower {
+                    'l' => bold = true,
+                    'r' => {
+                        bold = false;
+                        color = force_color.unwrap_or(default_color);
+                    }
+                    'k' | 'm' | 'n' | 'o' => {}
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        out.push(StyledChar { ch, color, bold });
+    }
+    out
+}
+
+fn styled_runs(chars: &[StyledChar]) -> Vec<(String, u32, bool)> {
+    let mut runs: Vec<(String, u32, bool)> = Vec::new();
+    for cell in chars {
+        if let Some(last) = runs.last_mut()
+            && last.1 == cell.color
+            && last.2 == cell.bold
+        {
+            last.0.push(cell.ch);
+            continue;
+        }
+        runs.push((cell.ch.to_string(), cell.color, cell.bold));
+    }
+    runs
+}
+
+fn draw_ui_text(
     draw: &mut dyn mod_api::DrawContext,
-    cx: f32,
-    cy: f32,
-    r_inner: f32,
-    r_outer: f32,
-    a0: f32,
-    a1: f32,
+    text: &str,
+    x: f32,
+    y: f32,
+    color: u32,
+    scale: f32,
+    shadow: bool,
+    bold: bool,
+) {
+    if (scale - 1.0).abs() < 0.01 {
+        draw.text(text, [x, y], color, shadow);
+        if bold {
+            draw.text(text, [x + 0.7, y], color, shadow);
+        }
+    } else {
+        draw.text_scaled(text, [x, y], color, shadow, scale);
+        if bold {
+            draw.text_scaled(text, [x + 0.7 * scale, y], color, shadow, scale);
+        }
+    }
+}
+
+fn draw_ui_centered(
+    draw: &mut dyn mod_api::DrawContext,
+    text: &str,
+    center_x: f32,
+    y: f32,
+    color: u32,
+    scale: f32,
+    shadow: bool,
+) {
+    let width = draw.text_width(text) * scale;
+    draw_ui_text(draw, text, center_x - width / 2.0, y, color, scale, shadow, false);
+}
+
+fn styled_width(draw: &dyn mod_api::DrawContext, chars: &[StyledChar]) -> f32 {
+    styled_runs(chars).iter().map(|(text, ..)| draw.text_width(text)).sum()
+}
+
+fn draw_styled_centered(
+    draw: &mut dyn mod_api::DrawContext,
+    chars: &[StyledChar],
+    center_x: f32,
+    y: f32,
+    scale: f32,
+) {
+    let runs = styled_runs(chars);
+    let total: f32 = runs.iter().map(|(text, ..)| draw.text_width(text) * scale).sum();
+    let mut x = center_x - total / 2.0;
+    for (text, color, bold) in runs {
+        let width = draw.text_width(&text) * scale;
+        draw_ui_text(draw, &text, x, y, color, scale, true, bold);
+        x += width;
+    }
+}
+
+fn wrap_styled_chars(
+    draw: &dyn mod_api::DrawContext,
+    chars: &[StyledChar],
+    max_width: f32,
+    max_lines: usize,
+) -> Vec<Vec<StyledChar>> {
+    let mut lines: Vec<Vec<StyledChar>> = vec![Vec::new()];
+    let mut width = 0.0_f32;
+    for cell in chars {
+        let char_width = draw.text_width(&cell.ch.to_string());
+        if width > 0.0 && width + char_width > max_width {
+            if lines.len() >= max_lines {
+                break;
+            }
+            lines.push(Vec::new());
+            width = 0.0;
+        }
+        width += char_width;
+        if let Some(line) = lines.last_mut() {
+            line.push(*cell);
+        }
+    }
+    lines
+}
+
+fn ui_text_approx_width(text: &str) -> f32 {
+    plain_mc_text(text)
+        .chars()
+        .map(|ch| match ch {
+            ' ' => 3.0,
+            ':' | '.' | ',' | '!' | '|' | 'i' | 'l' | 'I' => 2.0,
+            c if (c as u32) > 0x2E7F => 9.0,
+            _ => 6.0,
+        })
+        .sum()
+}
+
+fn draw_ring_border(draw: &mut dyn mod_api::DrawContext, rect: [f32; 4], color: u32, scale: f32) {
+    let thickness = (1.0 * scale).max(1.0);
+    let [x, y, w, h] = rect;
+    draw.fill([x, y, w, thickness], color);
+    draw.fill([x, y + h - thickness, w, thickness], color);
+    draw.fill([x, y + thickness, thickness, h - thickness * 2.0], color);
+    draw.fill([x + w - thickness, y + thickness, thickness, h - thickness * 2.0], color);
+}
+
+/// YSM's dark flat button used on the roulette: #434242 fill, cream border on
+/// hover and a centred cream label with shadow.
+fn draw_ring_button(
+    draw: &mut dyn mod_api::DrawContext,
+    rect: [f32; 4],
+    label: &str,
+    hovered: bool,
+    scale: f32,
+) {
+    draw.fill(rect, RING_BUTTON_BG);
+    if hovered {
+        draw_ring_border(draw, rect, RING_TEXT, scale);
+    }
+    let label_width = draw.text_width(label) * scale;
+    let x = rect[0] + (rect[2] - label_width) / 2.0;
+    let y = rect[1] + (rect[3] - 8.0 * scale) / 2.0;
+    draw_ui_text(draw, label, x, y, RING_TEXT, scale, true, false);
+}
+
+/// Straight-edged trapezoid fan (the original uses a single four-vertex quad
+/// per sector, not an arc), so the wheel's outer silhouette is an octagon.
+fn draw_fan(
+    draw: &mut dyn mod_api::DrawContext,
+    rl: &RingLayout,
+    r_in: f32,
+    r_out: f32,
+    start: f32,
+    end: f32,
     argb: u32,
 ) {
-    let segments = 4usize;
-    let mut triangles = Vec::with_capacity(segments * 2);
-    let point = |angle: f32, radius: f32| {
+    let point = |radius: f32, angle: f32| {
         [
-            cx + radius * angle.cos(),
-            cy + radius * angle.sin(),
+            rl.x + radius * rl.scale * angle.cos(),
+            rl.y + radius * rl.scale * angle.sin(),
         ]
     };
-    for step in 0..segments {
-        let t0 = a0 + (a1 - a0) * step as f32 / segments as f32;
-        let t1 = a0 + (a1 - a0) * (step + 1) as f32 / segments as f32;
-        let p00 = point(t0, r_inner);
-        let p10 = point(t1, r_inner);
-        let p11 = point(t1, r_outer);
-        let p01 = point(t0, r_outer);
-        triangles.push([
-            ring_vertex(p00[0], p00[1], argb),
-            ring_vertex(p10[0], p10[1], argb),
-            ring_vertex(p11[0], p11[1], argb),
-        ]);
-        triangles.push([
-            ring_vertex(p00[0], p00[1], argb),
-            ring_vertex(p11[0], p11[1], argb),
-            ring_vertex(p01[0], p01[1], argb),
-        ]);
+    let p1 = point(r_out, start);
+    let p2 = point(r_in, start);
+    let p3 = point(r_in, end);
+    let p4 = point(r_out, end);
+    let vertex = |p: [f32; 2]| mod_api::GuiVertex { pos: p, argb };
+    draw.triangles(&[[vertex(p1), vertex(p2), vertex(p3)], [vertex(p1), vertex(p3), vertex(p4)]]);
+}
+
+/// Original `⚙` in the mod's bitmap font is a small gold gear; draw it with
+/// eight spokes so it renders identically without depending on glyph coverage.
+fn draw_gear(draw: &mut dyn mod_api::DrawContext, cx: f32, cy: f32, scale: f32, argb: u32) {
+    let mut triangles = Vec::with_capacity(18);
+    let vertex = |x: f32, y: f32| mod_api::GuiVertex { pos: [x, y], argb };
+    for index in 0..8 {
+        let angle = std::f32::consts::TAU * index as f32 / 8.0;
+        let dir = [angle.cos(), angle.sin()];
+        let perp = [-angle.sin(), angle.cos()];
+        let inner = 1.4 * scale;
+        let outer = 5.2 * scale;
+        let half_inner = 1.5 * scale;
+        let half_outer = 0.8 * scale;
+        let p = |radius: f32, side: f32| {
+            [
+                cx + dir[0] * radius + perp[0] * side,
+                cy + dir[1] * radius + perp[1] * side,
+            ]
+        };
+        let a = p(inner, half_inner);
+        let b = p(inner, -half_inner);
+        let c = p(outer, -half_outer);
+        let d = p(outer, half_outer);
+        triangles.push([vertex(a[0], a[1]), vertex(b[0], b[1]), vertex(c[0], c[1])]);
+        triangles.push([vertex(a[0], a[1]), vertex(c[0], c[1]), vertex(d[0], d[1])]);
     }
     draw.triangles(&triangles);
+    let hub = 2.0 * scale;
+    draw.fill([cx - hub, cy - hub, hub * 2.0, hub * 2.0], argb);
 }
 
-/// Which ring sector (0..RING_SLOTS) the mouse is over, if any.
-fn ring_slot_at(rl: &RingLayout, mouse: [f32; 2]) -> Option<usize> {
-    let dx = mouse[0] - rl.cx;
-    let dy = mouse[1] - rl.cy;
-    let distance = (dx * dx + dy * dy).sqrt();
-    if distance < rl.r_inner || distance > rl.r_outer {
-        return None;
+fn draw_key_prompt(draw: &mut dyn mod_api::DrawContext, center_x: f32, y: f32, scale: f32) {
+    let parts: [(&str, u32); 3] = [("[ ", 0xFF_FF_FF_55), ("无", RING_TEXT), (" ]", 0xFF_FF_FF_55)];
+    let total: f32 = parts.iter().map(|(text, _)| draw.text_width(text) * scale).sum();
+    let mut x = center_x - total / 2.0;
+    for (text, color) in parts {
+        let width = draw.text_width(text) * scale;
+        draw_ui_text(draw, text, x, y, color, scale, true, false);
+        x += width;
     }
-    let step = std::f32::consts::TAU / RING_SLOTS as f32;
-    let relative = (dy.atan2(dx) + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
-    Some(((relative + step / 2.0) / step).floor() as usize % RING_SLOTS)
 }
 
-/// Draws the radial animation selector opened by holding Y: a full-screen
-/// dark overlay, a central animated preview and eight animation sectors
-/// around it. Pages cycle through all animations included in the model.
+/// The current classification level's entries. Falls back to all model
+/// animations when a model carries no `extra_animation` manifest at all, so
+/// the Y wheel still works on older/simple models.
+fn current_roulette_entries(entry: Option<&model::ModelEntry>, path: &[String]) -> Vec<model::RouletteEntry> {
+    let Some(entry) = entry else {
+        return Vec::new();
+    };
+    if let Some(last) = path.last() {
+        if let Some(classify) = entry.roulette.classification(last) {
+            return classify.entries.clone();
+        }
+    }
+    if !entry.roulette.entries.is_empty() {
+        return entry.roulette.entries.clone();
+    }
+    let mut names: Vec<String> = entry.anims.animations.keys().cloned().collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| model::RouletteEntry {
+            key: name.clone(),
+            label: name,
+        })
+        .collect()
+}
+
+fn ring_page_slot(state: &mut State, pages: usize) -> usize {
+    if state.ring_pages.len() != state.ring_path.len() + 1 {
+        state.ring_pages.resize(state.ring_path.len() + 1, 0);
+    }
+    let page = state
+        .ring_pages
+        .last()
+        .copied()
+        .unwrap_or(0)
+        .min(pages.saturating_sub(1));
+    if let Some(last) = state.ring_pages.last_mut() {
+        *last = page;
+    }
+    page
+}
+
+fn form_variable(form: &model::RouletteForm) -> String {
+    crate::molang::canonical(form.value.trim())
+}
+
+fn config_default_value(form: &model::RouletteForm) -> f64 {
+    match form.kind.as_str() {
+        "range" => {
+            let (min, max) = (form.min as f64, form.max as f64);
+            if min <= 0.0 && 0.0 <= max {
+                0.0
+            } else if min <= 1.0 && 1.0 <= max {
+                1.0
+            } else if min.is_finite() && max.is_finite() {
+                min.clamp(min, max)
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0,
+    }
+}
+
+fn config_value(state: &State, model_id: &str, form: &model::RouletteForm) -> f64 {
+    let key = form_variable(form);
+    state
+        .config_values
+        .get(model_id)
+        .and_then(|values| values.get(&key))
+        .copied()
+        .unwrap_or_else(|| config_default_value(form))
+}
+
+fn set_config_value(state: &mut State, model_id: &str, form: &model::RouletteForm, value: f64) {
+    let key = form_variable(form);
+    if key.is_empty() {
+        return;
+    }
+    state
+        .config_values
+        .entry(model_id.to_owned())
+        .or_default()
+        .insert(key, value);
+    state.preview_last = 0;
+}
+
+fn format_decimal(value: f32) -> String {
+    let mut text = format!("{:.2}", value);
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    if text == "-0" {
+        text = "0".to_owned();
+    }
+    text
+}
+
+fn radio_columns(form: &model::RouletteForm) -> (usize, f32) {
+    if form.labels.is_empty() {
+        return (1, 14.0);
+    }
+    let mut line_max = 0.0_f32;
+    for (name, _) in &form.labels {
+        line_max = line_max.max(ui_text_approx_width(name) + 16.0);
+    }
+    let columns = if line_max <= 0.0 {
+        1
+    } else {
+        ((115.0 / line_max).floor() as usize).max(1)
+    };
+    let rows = form.labels.len().div_ceil(columns);
+    let max_height = rows as f32 * 14.0 + 14.0;
+    (columns, max_height)
+}
+
+#[derive(Clone)]
+struct ConfigLayoutItem {
+    index: usize,
+    top: f32,
+    height: f32,
+    columns: usize,
+    max_height: f32,
+}
+
+/// Lays out the active config button's forms in the original's unscaled
+/// coordinates relative to `y` (first field at `-46`).
+fn config_layout(forms: &[model::RouletteForm]) -> (Vec<ConfigLayoutItem>, f32) {
+    let mut items = Vec::new();
+    let mut cursor = -46.0_f32;
+    for (index, form) in forms.iter().enumerate() {
+        match form.kind.as_str() {
+            "checkbox" => {
+                items.push(ConfigLayoutItem {
+                    index,
+                    top: cursor,
+                    height: 12.0,
+                    columns: 1,
+                    max_height: 12.0,
+                });
+                cursor += 14.0;
+            }
+            "range" => {
+                items.push(ConfigLayoutItem {
+                    index,
+                    top: cursor,
+                    height: 15.0,
+                    columns: 1,
+                    max_height: 15.0,
+                });
+                cursor += 17.0;
+            }
+            "radio" => {
+                let (columns, max_height) = radio_columns(form);
+                items.push(ConfigLayoutItem {
+                    index,
+                    top: cursor,
+                    height: max_height,
+                    columns,
+                    max_height,
+                });
+                cursor += max_height + 3.0;
+            }
+            _ => {}
+        }
+    }
+    let max_scroll = (cursor - 110.0).max(0.0);
+    (items, max_scroll)
+}
+
+fn config_scroll_max(state: &State) -> f32 {
+    let Some(model_id) = state.selected.as_deref() else { return 0.0 };
+    let Some(button_id) = state.ring_config.as_deref() else { return 0.0 };
+    let Some(entry) = state.models.iter().find(|model| model.id == model_id) else { return 0.0 };
+    let Some(button) = entry.roulette.button(button_id) else { return 0.0 };
+    config_layout(&button.forms).1
+}
+
+fn config_scroll_by(state: &mut State, delta: f32) {
+    let max = config_scroll_max(state);
+    state.ring_config_scroll = (state.ring_config_scroll + delta).clamp(0.0, max);
+}
+
+/// Executes a radio label's Molang instruction string (`v.type=0; ...`) into
+/// the model's stored config variables.
+fn apply_label_program(state: &mut State, model_id: &str, program: &str) {
+    let mut values = state
+        .config_values
+        .get(model_id)
+        .cloned()
+        .unwrap_or_default();
+    for statement in program.split(';') {
+        let statement = statement.trim();
+        if statement.is_empty() {
+            continue;
+        }
+        let Some((lhs, rhs)) = statement.split_once('=') else { continue };
+        let key = crate::molang::canonical(lhs.trim());
+        if key.is_empty() {
+            continue;
+        }
+        let normalized = rhs
+            .trim()
+            .replace("v.", "variable.")
+            .replace("q.", "query.")
+            .replace("c.", "ctrl.");
+        let mut vars = crate::molang::Vars::new(&[]);
+        for (name, value) in &values {
+            vars.set(name, *value);
+        }
+        if let Ok(program) = crate::molang::parse_cached(&normalized) {
+            let value = program.eval(&mut vars);
+            if value.is_finite() {
+                values.insert(key, value);
+            }
+        }
+    }
+    state.config_values.insert(model_id.to_owned(), values);
+    state.preview_last = 0;
+}
+
+fn apply_slider_value(state: &mut State, model_id: &str, form: &model::RouletteForm, mouse_base_x: f32) {
+    let min = f64::from(form.min);
+    let max = f64::from(form.max);
+    let span = (max - min).max(0.0);
+    let fraction = ((mouse_base_x - (125.0 + 4.0)) / (115.0 - 8.0)).clamp(0.0, 1.0) as f64;
+    let raw = min + fraction * span;
+    let step = f64::from(form.step);
+    let value = if step > 0.0 && step.is_finite() {
+        let steps = ((raw - min) / step).round();
+        (min + steps * step).clamp(min, max)
+    } else {
+        raw.clamp(min, max)
+    };
+    set_config_value(state, model_id, form, value);
+}
+
+fn ring_text_center(draw: &mut dyn mod_api::DrawContext, text: &str, center_x: f32, y: f32, color: u32, scale: f32) {
+    draw_ui_centered(draw, text, center_x, y, color, scale, true);
+}
+
+fn draw_flat_checkbox(
+    draw: &mut dyn mod_api::DrawContext,
+    rect: [f32; 4],
+    label: &str,
+    checked: bool,
+    scale: f32,
+    background: bool,
+) {
+    if background {
+        draw.fill(rect, 0xEF_43_42_42);
+    }
+    let box_rect = [
+        rect[0] + 2.0 * scale,
+        rect[1] + 1.0 * scale,
+        10.0 * scale,
+        10.0 * scale,
+    ];
+    draw.fill(box_rect, if checked { RING_SELECT_BG } else { 0xFF_2B_2B_2B });
+    draw_ring_border(
+        draw,
+        box_rect,
+        if checked { 0xFF_BF_E4_FF } else { 0xFF_8A_8A_8A },
+        scale,
+    );
+    if checked {
+        let px = 1.2 * scale;
+        for (ox, oy) in [(2.4, 5.0), (3.6, 6.2), (4.8, 7.4), (6.0, 6.2), (7.2, 5.0), (8.4, 3.8)] {
+            draw.fill(
+                [box_rect[0] + ox * scale, box_rect[1] + oy * scale, px, px],
+                0xFF_FF_FF_FF,
+            );
+        }
+    }
+    draw_ui_text(
+        draw,
+        &plain_mc_text(label),
+        rect[0] + 14.0 * scale,
+        rect[1] + 2.0 * scale,
+        0xFF_FF_FF_FF,
+        scale,
+        false,
+        false,
+    );
+}
+
+fn draw_config_forms(
+    draw: &mut dyn mod_api::DrawContext,
+    entry: &model::ModelEntry,
+    state: &State,
+    rl: &RingLayout,
+    mouse: [f32; 2],
+) -> bool {
+    let Some(button_id) = state.ring_config.as_deref() else {
+        return false;
+    };
+    let Some(button) = entry.roulette.button(button_id) else {
+        return false;
+    };
+    let (items, _) = config_layout(&button.forms);
+    let scale = rl.scale;
+    let up = rl.scroll_up();
+    let down = rl.scroll_down();
+    draw_ring_button(draw, up, "↑", inside(up, mouse), scale);
+    draw_ring_button(draw, down, "↓", inside(down, mouse), scale);
+
+    let clip = rl.config_clip();
+    let _ = draw.push_clip(clip);
+    let scroll = state.ring_config_scroll;
+    for item in &items {
+        let Some(form) = button.forms.get(item.index) else { continue };
+        let y_base = item.top - scroll;
+        let top = rl.y + y_base * scale;
+        let x = rl.x + 125.0 * scale;
+        match form.kind.as_str() {
+            "checkbox" => {
+                let rect = [x, top, 115.0 * scale, 12.0 * scale];
+                let checked = config_value(state, &entry.id, form) != 0.0;
+                draw_flat_checkbox(draw, rect, &form.title, checked, scale, true);
+            }
+            "range" => {
+                let rect = [x, top, 115.0 * scale, 15.0 * scale];
+                draw.fill(rect, RING_BUTTON_BG);
+                draw_ring_border(draw, rect, 0xFF_7A_7A_7A, scale);
+                let value = config_value(state, &entry.id, form);
+                let min = f64::from(form.min);
+                let max = f64::from(form.max);
+                let fraction = if (max - min).abs() > 1e-9 {
+                    ((value - min) / (max - min)).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let handle_x = x + fraction * 107.0 * scale;
+                let handle = [handle_x, top, 8.0 * scale, 15.0 * scale];
+                draw.fill(handle, RING_SELECT_BG);
+                draw_ring_border(draw, handle, 0xFF_BF_E4_FF, scale);
+                let title = plain_mc_text(&form.title);
+                draw_ui_text(
+                    draw,
+                    &title,
+                    x + 2.0 * scale,
+                    top + 3.5 * scale,
+                    0xFF_FF_FF_FF,
+                    scale,
+                    false,
+                    false,
+                );
+                let value_text = format_decimal(value as f32);
+                let value_width = draw.text_width(&value_text) * scale;
+                draw_ui_text(
+                    draw,
+                    &value_text,
+                    x + rect[2] - value_width - 2.0 * scale,
+                    top + 3.5 * scale,
+                    0xFF_FF_FF_FF,
+                    scale,
+                    false,
+                    false,
+                );
+            }
+            "radio" => {
+                let radio_rect = [x, top, 115.0 * scale, item.max_height * scale];
+                draw.fill(radio_rect, 0xEF_43_42_42);
+                let title = plain_mc_text(&form.title);
+                draw_ui_text(
+                    draw,
+                    &title,
+                    x + 2.0 * scale,
+                    top + 3.5 * scale,
+                    0xFF_FF_FF_FF,
+                    scale,
+                    false,
+                    false,
+                );
+                let selected = (config_value(state, &entry.id, form).round() as i64).max(0) as usize;
+                let columns = item.columns.max(1);
+                let per_width = (110.0_f32 / columns as f32).round();
+                for (label_index, (name, _)) in form.labels.iter().enumerate() {
+                    let cell_x = x + (127.0 - 125.0 + per_width * (label_index % columns) as f32) * scale;
+                    let cell_y = top + (14.0 + 14.0 * (label_index / columns) as f32) * scale;
+                    let cell = [cell_x, cell_y, per_width * scale, 12.0 * scale];
+                    draw_flat_checkbox(
+                        draw,
+                        cell,
+                        name,
+                        label_index == selected,
+                        scale,
+                        false,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = draw.pop_clip();
+    true
+}
+
+/// Draws the original animation roulette opened by holding Y.
 fn draw_quick_menu(
     draw: &mut dyn mod_api::DrawContext,
     _host: &dyn ClientHost,
@@ -1481,185 +2148,183 @@ fn draw_quick_menu(
 ) {
     let [width, height] = draw.size();
     let rl = ring_layout(width, height);
+    let scale = rl.scale;
+
+    // Minecraft's screen background: blurred world under the dark overlay.
+    draw.blur_behind();
+    draw.fill([0.0, 0.0, width, height], OVERLAY);
+
+    let pages = {
+        let lookup = state
+            .selected
+            .as_deref()
+            .and_then(|id| state.models.iter().find(|model| model.id == id));
+        page_count(current_roulette_entries(lookup, &state.ring_path).len(), RING_SLOTS)
+    };
+    let page = ring_page_slot(state, pages);
     let selected_entry = state
         .selected
         .as_deref()
         .and_then(|id| state.models.iter().find(|model| model.id == id));
-    let rows = animation_entries(selected_entry);
-    let pages = page_count(rows.len(), RING_SLOTS);
-    let page = state.action_page.min(pages - 1);
-    state.action_page = page;
+    let entries = current_roulette_entries(selected_entry, &state.ring_path);
 
-    draw.fill([0.0, 0.0, width, height], OVERLAY);
-
-    // Header: model name, page hint.
-    let model_name = selected_entry
-        .map(|entry| entry.display.as_str())
-        .unwrap_or("未选择模型");
-    let title = format!("动画选择 · {model_name}");
-    let title = fit_text(draw, &title, (width - 280.0).max(120.0));
-    let title_width = draw.text_width(&title);
-    let title_y = (rl.cy - rl.r_outer - 40.0).max(42.0);
-    draw.text(
-        &title,
-        [rl.cx - title_width / 2.0, title_y],
-        CREAM,
-        false,
-    );
-    let hint = "点击圆环选择动作 · 滚轮或按钮翻页 · Esc/Y 关闭";
-    let hint_width = draw.text_width(hint);
-    draw.text(
-        hint,
-        [rl.cx - hint_width / 2.0, title_y + 13.0],
-        DEBUG_GRAY,
-        false,
-    );
-
-    // Center disc and animated character preview.
-    draw_disc(draw, rl.cx, rl.cy, rl.r_inner - 5.0, 0xFF_1A_1A_1E);
-    draw_disc(draw, rl.cx, rl.cy, rl.r_inner - 8.0, 0xFF_24_24_28);
-    let preview = state
-        .preview_uploaded
-        .as_ref()
-        .map(|(_, _, width, height)| (*width, *height));
-    if let Some((pw, ph)) = preview {
-        let max_w = rl.r_inner * 1.22;
-        let max_h = rl.r_inner * 1.38;
-        let scale = (max_w / pw as f32).min(max_h / ph as f32);
-        let dw = pw as f32 * scale;
-        let dh = ph as f32 * scale;
-        draw.sprite(
-            PREVIEW_ID,
-            [0.0, 0.0, pw as f32, ph as f32],
-            [rl.cx - dw / 2.0, rl.cy - dh / 2.0 - 5.0, dw, dh],
-            None,
-        );
-    } else {
-        let label = if selected_entry.is_some() { "暂无预览" } else { "未选择模型" };
-        let label_width = draw.text_width(label);
-        draw.text(
-            label,
-            [rl.cx - label_width / 2.0, rl.cy - 10.0],
-            GRAY,
-            false,
-        );
+    // Mouse in the roulette's unscaled coordinate space.
+    let dx = (mouse[0] - rl.x) / scale;
+    let dy = (mouse[1] - rl.y) / scale;
+    let distance = (dx * dx + dy * dy).sqrt();
+    let mut theta = dy.atan2(dx);
+    if theta < 0.0 {
+        theta += std::f32::consts::TAU;
     }
-    let current = state.anim_override.as_deref().unwrap_or("自动（按控制器）");
-    let current_label = fit_text(
-        draw,
-        &format!("当前：{current}"),
-        (rl.r_inner * 1.45).max(80.0),
-    );
-    let current_width = draw.text_width(&current_label);
-    draw.text(
-        &current_label,
-        [rl.cx - current_width / 2.0, rl.cy + rl.r_inner * 0.72],
-        GRAY,
-        false,
-    );
 
-    // Ring sectors.
-    let step = std::f32::consts::TAU / RING_SLOTS as f32;
-    let gap = 0.045;
-    let hovered = ring_slot_at(&rl, mouse);
-    let label_radius = (rl.r_inner + rl.r_outer) / 2.0;
-    let label_max = (rl.r_outer - rl.r_inner) * 0.94;
-    for slot in 0..RING_SLOTS {
-        let center = -std::f32::consts::FRAC_PI_2 + slot as f32 * step;
-        let row = rows.get(page * RING_SLOTS + slot);
-        let selected = match row {
-            Some(None) => state.anim_override.is_none(),
-            Some(Some(name)) => state.anim_override.as_deref() == Some(name.as_str()),
-            None => false,
-        };
-        let hover = hovered == Some(slot) && row.is_some();
-        let color = if selected {
-            CARD_SELECTED
-        } else if row.is_none() {
-            0xA0_24_24_28
-        } else if hover {
-            0xFF_55_52_52
+    let visible = entries.len().saturating_sub(page * RING_SLOTS).min(RING_SLOTS);
+    let sector_step = std::f32::consts::TAU / RING_SLOTS as f32;
+    let spacing = std::f32::consts::PI / 90.0;
+    for slot in 0..visible {
+        let index = page * RING_SLOTS + slot;
+        let entry = &entries[index];
+        let start = sector_step * slot as f32 + spacing;
+        let end = sector_step * (slot + 1) as f32 - spacing;
+        let has_config = entry.label.starts_with('#');
+        let hovered = start < theta && theta < end && distance > 50.0 && distance < 100.0;
+        if hovered {
+            if has_config {
+                draw_fan(draw, &rl, 50.0, 115.0, start, end, 0xF0_FF_B1_00);
+                draw_fan(draw, &rl, 25.0, 50.0, start, end, 0x90_00_00_00);
+            } else {
+                draw_fan(draw, &rl, 25.0, 115.0, start, end, 0xF0_FF_B1_00);
+            }
         } else {
-            CARD_BG
-        };
-        draw_ring_sector(
-            draw,
-            rl.cx,
-            rl.cy,
-            rl.r_inner,
-            rl.r_outer,
-            center - step / 2.0 + gap,
-            center + step / 2.0 - gap,
-            color,
-        );
-        if let Some(row) = row {
-            let label = row.as_deref().unwrap_or("自动");
-            let label = fit_text(draw, label, label_max);
-            let label_width = draw.text_width(&label);
-            let lx = rl.cx + label_radius * center.cos() - label_width / 2.0;
-            let ly = rl.cy + label_radius * center.sin() - 4.0;
-            draw.text(
-                &label,
-                [lx, ly],
-                if selected { 0xFF_1B_1B_1F } else { CREAM },
-                false,
-            );
+            draw_fan(draw, &rl, 25.0, 105.0, start, end, 0x90_00_00_00);
+        }
+        if has_config {
+            let config_hovered = start < theta && theta < end && distance > 20.0 && distance < 50.0;
+            if config_hovered {
+                draw_fan(draw, &rl, 15.0, 50.0, start, end, 0xF0_00_CE_FF);
+            } else {
+                draw_fan(draw, &rl, 25.0, 50.0, start, end, 0x70_00_CE_FF);
+            }
         }
     }
 
-    // Pager below the ring.
-    if pages > 1 {
-        flat_button(
-            draw,
-            rl.prev,
-            "上一页",
-            inside(rl.prev, mouse),
-            false,
-        );
-        flat_button(
-            draw,
-            rl.next,
-            "后一页",
-            inside(rl.next, mouse),
-            false,
-        );
-        let info = format!("{}/{}", page + 1, pages);
-        let info_width = draw.text_width(&info);
-        draw.text(
-            &info,
-            [rl.cx - info_width / 2.0, rl.prev[1] + 7.0],
-            CREAM,
-            false,
-        );
+    // Sector labels (original start angle is PI/8, radius 65, max width 50).
+    let show_key = page == 0 && state.ring_path.is_empty();
+    for slot in 0..visible {
+        let index = page * RING_SLOTS + slot;
+        let entry = &entries[index];
+        let angle = std::f32::consts::PI / 8.0 + sector_step * slot as f32;
+        let text_x = (rl.x + 65.0 * scale * angle.cos()).floor();
+        let y_pos = (rl.y + 65.0 * scale * angle.sin() - 4.5 * scale).floor();
+        let is_classify = entry.key.starts_with('#');
+        let has_config = entry.label.starts_with('#');
+        let mut label = entry.label.clone();
+        let mut show_gear = false;
+        if has_config {
+            let button_id = entry.label.trim_start_matches('#');
+            if let Some(button) = selected_entry.and_then(|model| model.roulette.button(button_id)) {
+                label = button.name.clone();
+                show_gear = true;
+            }
+        }
+        if label.trim().is_empty() {
+            label = index.to_string();
+        }
+        if show_gear {
+            let gear_x = (rl.x + 35.0 * scale * angle.cos()).floor();
+            let gear_y = (rl.y + 35.0 * scale * angle.sin() - 4.5 * scale).floor();
+            draw_gear(draw, gear_x, gear_y, scale, RING_GOLD);
+        }
+        let force_red = if is_classify { Some(0xFF_FF_55_55) } else { None };
+        let chars = styled_mc_chars(&label, RING_TEXT, force_red);
+        let lines = wrap_styled_chars(draw, &chars, 50.0, 3);
+        let line_height = 9.0 * scale;
+        let mut y_offset = y_pos - lines.len() as f32 * line_height + 2.0 * scale;
+        if !show_key {
+            y_offset += line_height;
+        }
+        for line in &lines {
+            draw_styled_centered(draw, line, text_x, y_offset, scale);
+            y_offset += line_height;
+        }
+        if show_key {
+            draw_key_prompt(draw, text_x, y_pos + 4.0 * scale, scale);
+        }
     }
 
-    // Corner shortcuts: parts/settings open the full screen on those tabs;
-    // close leaves the ring.
-    flat_button(
+    // Center lock button (original `PlayerMoveEvent.switchLock()`).
+    let lock_rect = rl.lock_button();
+    let lock_label = if state.roulette_locked { "锁定：开" } else { "锁定：关" };
+    draw_ring_button(draw, lock_rect, lock_label, inside(lock_rect, mouse), scale);
+
+    // Path line and pager / return column on the right.
+    let path_text = if state.ring_path.is_empty() {
+        "路径：根目录".to_owned()
+    } else {
+        format!("路径：根目录 > {}", state.ring_path.join(" > "))
+    };
+    ring_text_center(
         draw,
-        rl.parts,
-        "部件",
-        inside(rl.parts, mouse),
-        false,
+        &path_text,
+        rl.x + 195.0 * scale,
+        rl.y - 100.0 * scale,
+        0xFF_FF_FF_FF,
+        scale,
     );
-    flat_button(
+    draw_ring_button(draw, rl.prev(), "<", inside(rl.prev(), mouse), scale);
+    draw_ring_button(draw, rl.next(), ">", inside(rl.next(), mouse), scale);
+    let page_box = rl.page_box();
+    draw.fill(page_box, 0xCF_00_00_00);
+    let page_text = format!("{}/{}", page + 1, pages);
+    ring_text_center(
         draw,
-        rl.settings,
-        "设置",
-        inside(rl.settings, mouse),
-        false,
+        &page_text,
+        rl.x + 197.0 * scale,
+        rl.y - 83.0 * scale,
+        RING_AQUA,
+        scale,
     );
-    flat_button(
+    draw_ring_button(
         draw,
-        rl.close,
-        "关闭",
-        inside(rl.close, mouse),
-        false,
+        rl.return_button(),
+        "返回",
+        inside(rl.return_button(), mouse),
+        scale,
     );
+
+    // Configuration widgets under the return button, clipped like the
+    // original scissor box.
+    if let Some(entry) = selected_entry {
+        let _ = draw_config_forms(draw, entry, state, &rl, mouse);
+    }
 }
 
-/// Handles a click while the animation ring is open. Every click is consumed
-/// by the ring screen; clicking outside the ring closes it.
+fn ring_return(state: &mut State) {
+    if !state.ring_path.is_empty() {
+        state.ring_path.pop();
+        state.ring_pages.pop();
+        state.ring_config = None;
+        state.ring_config_scroll = 0.0;
+        state.ring_drag = None;
+    } else {
+        CLOSE_REQUIRED.store(true, Ordering::Relaxed);
+    }
+}
+
+fn ring_toggle_page(state: &mut State, entries_len: usize, direction: i32) {
+    let pages = page_count(entries_len, RING_SLOTS);
+    let page = ring_page_slot(state, pages);
+    let next = if direction < 0 {
+        page.saturating_sub(1)
+    } else {
+        (page + 1).min(pages.saturating_sub(1))
+    };
+    if let Some(last) = state.ring_pages.last_mut() {
+        *last = next;
+    }
+}
+
+/// Handles clicks on the original roulette screen. Empty space does nothing,
+/// matching the original screen (only Y/Esc/返回 close it).
 fn quick_menu_click(
     state: &mut State,
     _host: &dyn ClientHost,
@@ -1669,82 +2334,262 @@ fn quick_menu_click(
     mouse: [f32; 2],
 ) -> bool {
     let rl = ring_layout(width, height);
-    if inside(rl.close, mouse) {
-        CLOSE_REQUIRED.store(true, Ordering::Relaxed);
-        return true;
-    }
-    if inside(rl.parts, mouse) {
-        state.quick_menu = false;
-        state.tab = 4;
-        return true;
-    }
-    if inside(rl.settings, mouse) {
-        state.quick_menu = false;
-        state.tab = 1;
-        return true;
-    }
-    let selected_entry = state
+    let scale = rl.scale;
+    let model_id = state.selected.clone().unwrap_or_default();
+    let entry_data = state
         .selected
         .as_deref()
         .and_then(|id| state.models.iter().find(|model| model.id == id));
-    let rows = animation_entries(selected_entry);
-    let pages = page_count(rows.len(), RING_SLOTS);
-    let page = state.action_page.min(pages - 1);
-    if pages > 1 && inside(rl.prev, mouse) {
-        if page > 0 {
-            state.action_page = page - 1;
+    let entries = current_roulette_entries(entry_data, &state.ring_path);
+    let pages = page_count(entries.len(), RING_SLOTS);
+    let page = ring_page_slot(state, pages);
+    let visible = entries.len().saturating_sub(page * RING_SLOTS).min(RING_SLOTS);
+
+    if inside(rl.lock_button(), mouse) {
+        state.roulette_locked = !state.roulette_locked;
+        return true;
+    }
+    if inside(rl.prev(), mouse) {
+        ring_toggle_page(state, entries.len(), -1);
+        return true;
+    }
+    if inside(rl.next(), mouse) {
+        ring_toggle_page(state, entries.len(), 1);
+        return true;
+    }
+    if inside(rl.return_button(), mouse) {
+        ring_return(state);
+        return true;
+    }
+
+    // Config panel buttons and form widgets.
+    let active_forms = state
+        .ring_config
+        .clone()
+        .and_then(|button_id| {
+            state
+                .models
+                .iter()
+                .find(|model| model.id == model_id)
+                .and_then(|model| model.roulette.button(&button_id))
+                .map(|button| (button_id, button.forms.clone()))
+        });
+    if let Some((button_id, forms)) = active_forms {
+        if inside(rl.scroll_up(), mouse) {
+            config_scroll_by(state, -50.0);
+            return true;
         }
-        return true;
-    }
-    if pages > 1 && inside(rl.next, mouse) {
-        if page + 1 < pages {
-            state.action_page = page + 1;
+        if inside(rl.scroll_down(), mouse) {
+            config_scroll_by(state, 50.0);
+            return true;
         }
-        return true;
+        let clip = rl.config_clip();
+        if inside(clip, mouse) {
+            let base_x = (mouse[0] - rl.x) / scale;
+            let base_y = (mouse[1] - rl.y) / scale;
+            let local_y = base_y + state.ring_config_scroll;
+            if base_x >= 125.0 && base_x <= 240.0 {
+                let (items, _) = config_layout(&forms);
+                for item in &items {
+                    let Some(form) = forms.get(item.index) else { continue };
+                    if local_y < item.top || local_y >= item.top + item.height {
+                        continue;
+                    }
+                    match form.kind.as_str() {
+                        "checkbox" => {
+                            let current = config_value(state, &model_id, form);
+                            set_config_value(state, &model_id, form, if current != 0.0 { 0.0 } else { 1.0 });
+                            return true;
+                        }
+                        "range" => {
+                            apply_slider_value(state, &model_id, form, base_x);
+                            state.ring_drag = Some((button_id.clone(), item.index));
+                            return true;
+                        }
+                        "radio" => {
+                            let columns = item.columns.max(1);
+                            let per_width = (110.0_f32 / columns as f32).round();
+                            let local_x = base_x - 127.0;
+                            let rel_y = local_y - item.top - 14.0;
+                            if rel_y < 0.0 {
+                                return true;
+                            }
+                            let row = (rel_y / 14.0).floor() as usize;
+                            let cell_offset = rel_y - row as f32 * 14.0;
+                            if cell_offset > 12.0 {
+                                return true;
+                            }
+                            let column = if local_x >= 0.0 {
+                                ((local_x / per_width).floor() as usize).min(columns.saturating_sub(1))
+                            } else {
+                                columns.saturating_sub(1)
+                            };
+                            // Only accept clicks inside the label grid's actual width.
+                            let in_width = local_x >= 0.0 && local_x <= per_width * columns as f32;
+                            let label_index = row * columns + column;
+                            if in_width && label_index < form.labels.len() {
+                                let (_, program) = form.labels[label_index].clone();
+                                apply_label_program(state, &model_id, &program);
+                                let key = form_variable(form);
+                                let touched = state
+                                    .config_values
+                                    .get(&model_id)
+                                    .is_some_and(|values| values.contains_key(&key));
+                                if !touched {
+                                    set_config_value(state, &model_id, form, label_index as f64);
+                                }
+                            }
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
-    if pages > 1
-        && mouse[1] >= rl.prev[1]
-        && mouse[1] <= rl.prev[1] + rl.prev[3]
-        && mouse[0] >= rl.prev[0]
-        && mouse[0] <= rl.next[0] + rl.next[2]
-    {
-        // Page readout between the pager buttons.
-        return true;
-    }
-    let dx = mouse[0] - rl.cx;
-    let dy = mouse[1] - rl.cy;
+
+    // Wheel sectors: outer ring selects an animation / classification /
+    // config animation, inner cyan wedge opens a config button.
+    let dx = (mouse[0] - rl.x) / scale;
+    let dy = (mouse[1] - rl.y) / scale;
     let distance = (dx * dx + dy * dy).sqrt();
-    if distance > rl.r_outer {
-        CLOSE_REQUIRED.store(true, Ordering::Relaxed);
-        return true;
+    let mut theta = dy.atan2(dx);
+    if theta < 0.0 {
+        theta += std::f32::consts::TAU;
     }
-    if let Some(slot) = ring_slot_at(&rl, mouse) {
-        if let Some(row) = rows.get(page * RING_SLOTS + slot) {
-            state.anim_override = row.clone();
-            state.preview_last = 0;
-            state.dirty = true;
+    let sector_step = std::f32::consts::TAU / RING_SLOTS as f32;
+    let spacing = std::f32::consts::PI / 90.0;
+    for slot in 0..visible {
+        let start = sector_step * slot as f32 + spacing;
+        let end = sector_step * (slot + 1) as f32 - spacing;
+        let index = page * RING_SLOTS + slot;
+        let entry = &entries[index];
+        if distance > 50.0 && distance < 100.0 && start < theta && theta < end {
+            let key = entry.key.clone();
+            if key == "#return" {
+                ring_return(state);
+            } else if key.starts_with('#') {
+                // The original screen caps nested classification screens at 5
+                // levels below the root.
+                if state.ring_path.len() >= 5 {
+                    return true;
+                }
+                let id = key.trim_start_matches('#').to_owned();
+                let exists = state
+                    .models
+                    .iter()
+                    .find(|model| model.id == model_id)
+                    .and_then(|model| model.roulette.classification(&id))
+                    .is_some();
+                if exists {
+                    state.ring_path.push(id);
+                    state.ring_pages.push(0);
+                    state.ring_config = None;
+                    state.ring_config_scroll = 0.0;
+                    state.ring_drag = None;
+                }
+            } else {
+                // Config entries still play their own animation on the outer
+                // ring, exactly like the original screen.
+                let mut animation_key = key.clone();
+                let label = entry.label.clone();
+                if !label.starts_with('#') {
+                    let model_has = |name: &str| {
+                        state
+                            .models
+                            .iter()
+                            .find(|model| model.id == model_id)
+                            .is_some_and(|model| model.anims.animations.contains_key(name))
+                    };
+                    if !model_has(&animation_key) && model_has(&label) {
+                        animation_key = label;
+                    }
+                }
+                let exists = state
+                    .models
+                    .iter()
+                    .find(|model| model.id == model_id)
+                    .is_some_and(|model| model.anims.animations.contains_key(&animation_key));
+                if exists {
+                    state.anim_override = Some(animation_key);
+                }
+                state.roulette_anim = true;
+                state.preview_last = 0;
+                state.dirty = true;
+                CLOSE_REQUIRED.store(true, Ordering::Relaxed);
+            }
+            return true;
+        }
+        let has_config = entry.label.starts_with('#');
+        if has_config && distance > 20.0 && distance < 50.0 && start < theta && theta < end {
+            let id = entry.label.trim_start_matches('#').to_owned();
+            let exists = state
+                .models
+                .iter()
+                .find(|model| model.id == model_id)
+                .and_then(|model| model.roulette.button(&id))
+                .is_some();
+            if exists {
+                state.ring_config = Some(id);
+                state.ring_config_scroll = 0.0;
+                state.ring_drag = None;
+            }
+            return true;
         }
     }
     true
 }
 
-/// Wheel over the ring pages through animation choices.
-fn quick_menu_scroll(state: &mut State, _at: &Layout, _mouse: [f32; 2], wheel: f64) -> bool {
-    let selected_entry = state
+/// Mouse wheel on the roulette: left of `x + 110` it turns wheel pages, on
+/// the right column it scrolls the active config forms (step 20).
+fn quick_menu_scroll(
+    state: &mut State,
+    width: f32,
+    height: f32,
+    mouse: [f32; 2],
+    wheel: f64,
+) -> bool {
+    if wheel == 0.0 {
+        return true;
+    }
+    let rl = ring_layout(width, height);
+    let entry_data = state
         .selected
         .as_deref()
         .and_then(|id| state.models.iter().find(|model| model.id == id));
-    let rows = animation_entries(selected_entry);
-    let pages = page_count(rows.len(), RING_SLOTS);
-    let page = state.action_page.min(pages - 1);
-    if wheel > 0.0 && page > 0 {
-        state.action_page = page - 1;
-    } else if wheel < 0.0 && page + 1 < pages {
-        state.action_page = page + 1;
+    let entries_len = current_roulette_entries(entry_data, &state.ring_path).len();
+    let over_wheel = mouse[0] < rl.x + 110.0 * rl.scale;
+    if over_wheel {
+        if wheel > 0.0 {
+            ring_toggle_page(state, entries_len, -1);
+        } else {
+            ring_toggle_page(state, entries_len, 1);
+        }
+    } else if wheel > 0.0 {
+        config_scroll_by(state, -20.0);
+    } else {
+        config_scroll_by(state, 20.0);
     }
     true
 }
 
+/// Processes a mouse drag while the roulette is open (slider dragging).
+fn quick_menu_drag(state: &mut State, width: f32, height: f32, mouse: [f32; 2]) {
+    let Some((button_id, form_index)) = state.ring_drag.clone() else { return };
+    let rl = ring_layout(width, height);
+    let scale = rl.scale;
+    let model_id = state.selected.clone().unwrap_or_default();
+    let form = state
+        .models
+        .iter()
+        .find(|model| model.id == model_id)
+        .and_then(|model| model.roulette.button(&button_id))
+        .and_then(|button| button.forms.get(form_index))
+        .cloned();
+    let Some(form) = form else { return };
+    let base_x = (mouse[0] - rl.x) / scale;
+    apply_slider_value(state, &model_id, &form, base_x);
+}
 /// One 16x16 icon from the mod's icon sheet; false when no atlas has it, so
 /// the caller can fall back to a text label.
 fn icon(draw: &mut dyn mod_api::DrawContext, dst: [f32; 4], uv: (f32, f32)) -> bool {
@@ -1843,6 +2688,7 @@ fn select_model(state: &mut State, id: &str) {
     // switched off in the settings tab, turn it back on so the click works.
     state.settings.insert("enabled".to_owned(), true);
     state.anim_override = None;
+    state.roulette_anim = false;
     if state.selected.as_deref() != Some(id) {
         state.selected = Some(id.to_owned());
         state.texture_index = 0;
@@ -1860,6 +2706,7 @@ fn cycle_texture(state: &mut State) {
     if count > 0 {
         state.settings.insert("enabled".to_owned(), true);
         state.anim_override = None;
+        state.roulette_anim = false;
         state.texture_index = (state.texture_index + 1) % count;
         state.preview_last = 0;
         state.dirty = true;
@@ -1946,9 +2793,11 @@ impl Hooks for Ysm {
             if let Some(active) = active {
                 free_textures(host, &active);
             }
-            ensure_preview_uploaded(host);
-            if with_state(|state| !state.quick_menu && state.tab == 0) {
-                ensure_card_previews(host);
+            if with_state(|state| !state.quick_menu) {
+                ensure_preview_uploaded(host);
+                if with_state(|state| state.tab == 0) {
+                    ensure_card_previews(host);
+                }
             }
         } else {
             if with_state(|state| state.preview_uploaded.take().is_some()) {
@@ -1962,8 +2811,29 @@ impl Hooks for Ysm {
                 state.y_hold_start = None;
                 state.y_hold_fired = false;
                 state.y_click_pending = false;
+                state.ring_config = None;
+                state.ring_config_scroll = 0.0;
+                state.ring_drag = None;
+                state.ring_path.clear();
+                state.ring_pages.clear();
+                state.ring_pages.push(0);
             });
         }
+        // An unlocked roulette animation is interrupted as soon as the player
+        // moves; with 锁定：开 it keeps playing until another animation is
+        // chosen (matching YSM's PlayerMoveEvent.switchLock handling).
+        with_state(|state| {
+            if state.roulette_anim
+                && !state.roulette_locked
+                && state.anim_override.is_some()
+                && state.preview_pose.as_ref().is_some_and(|pose| pose.walk_speed > 0.05)
+            {
+                state.anim_override = None;
+                state.roulette_anim = false;
+                state.preview_last = 0;
+                state.dirty = true;
+            }
+        });
         // Two-pool cache sweep, bounded to one small batch every 10 seconds.
         if now.saturating_sub(with_state(|state| state.last_cache_sweep)) >= 10_000 {
             let stats = storage::maintain(&*host, now);
@@ -2020,6 +2890,12 @@ impl Hooks for Ysm {
                             state.quick_menu = true;
                             state.action_page = 0;
                             state.part_page = 0;
+                            state.ring_path.clear();
+                            state.ring_pages.clear();
+                            state.ring_pages.push(0);
+                            state.ring_config = None;
+                            state.ring_config_scroll = 0.0;
+                            state.ring_drag = None;
                             open_ring = true;
                         }
                     }
@@ -2065,6 +2941,7 @@ impl Hooks for Ysm {
                 state.settings = prefs.settings;
                 state.parts_enabled = prefs.parts_enabled;
                 state.anim_override = prefs.anim_override;
+                state.roulette_anim = false;
                 signature::set_strict(
                     state.settings.get("strict_signature").copied().unwrap_or(false),
                 );
@@ -2182,6 +3059,7 @@ impl Hooks for Ysm {
                         .map(str::to_owned);
                     with_state(|state| {
                         state.anim_override = anim;
+                        state.roulette_anim = false;
                         state.dirty = true;
                     });
                     *event.response = "{\"cancel\":false}".into();
@@ -2276,11 +3154,12 @@ impl Hooks for Ysm {
             return Flow::Continue;
         }
         let player = event.player;
-        let pose = player_pose(host, &player);
+        let mut pose = player_pose(host, &player);
         let mut guard = STATE.lock().unwrap_or_else(|error| error.into_inner());
         let Some(state) = guard.as_mut() else {
             return Flow::Continue;
         };
+        pose.extra_vars = extra_vars_for_state(state);
         if event.who.local {
             state.preview_pose = Some(pose.clone());
         }
@@ -2324,6 +3203,7 @@ impl Hooks for Ysm {
         let now = host.millis();
         let values = render::base_vars(&pose, pose.age - memory.start);
         let mut vars = crate::molang::Vars::new(&values);
+        render::apply_extra_vars(&mut vars, &pose);
         let animation = choose_with_override(entry, memory, &pose, &mut vars, now as f64, state.anim_override.as_deref());
         let frame_tick = animation
             .iter()
@@ -2920,6 +3800,7 @@ impl Hooks for Ysm {
                                     break;
                                 };
                                 state.anim_override = row.clone();
+                                state.roulette_anim = false;
                                 state.preview_last = 0;
                                 state.dirty = true;
                                 break;
@@ -3044,6 +3925,9 @@ impl Hooks for Ysm {
             return Flow::Continue;
         }
         if with_state(|state| state.quick_menu) {
+            with_state(|state| {
+                state.ring_drag = None;
+            });
             return Flow::Cancel;
         }
         let handled = with_state(|state| {
@@ -3069,6 +3953,9 @@ impl Hooks for Ysm {
             return Flow::Continue;
         }
         if with_state(|state| state.quick_menu) {
+            let rect = event.screen.rect;
+            let mouse = event.screen.mouse;
+            with_state(|state| quick_menu_drag(state, rect[2], rect[3], mouse));
             return Flow::Cancel;
         }
         let handled = with_state(|state| {
@@ -3103,8 +3990,9 @@ impl Hooks for Ysm {
         let at = layout(screen_rect[2], screen_rect[3]);
         let quick = with_state(|state| state.quick_menu);
         if quick {
-            let consumed =
-                with_state(|state| quick_menu_scroll(state, &at, mouse, event.scroll[1]));
+            let consumed = with_state(|state| {
+                quick_menu_scroll(state, screen_rect[2], screen_rect[3], mouse, event.scroll[1])
+            });
             return if consumed {
                 Flow::Cancel
             } else {
