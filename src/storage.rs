@@ -208,3 +208,130 @@ pub fn maintain(host: &dyn ClientHost, now: u64) -> CacheStats {
     }
     stats
 }
+
+
+// Real decoded-container disk cache. Uses only the mod-owned data directory,
+// never exports model files or changes the original .ysm. A source path has
+// one versioned packet; full source digest invalidates stale data even if
+// size/mtime are unchanged. Digest also detects partial or corrupt writes.
+const DECODED_FOLDER: &str = "decoded-cache-v1";
+const DECODED_MAGIC: &[u8;8] = b"YSMDC001";
+const MAX_CACHE_FILE: usize = 32 << 20;
+const MAX_CACHE_POOL: u64 = 256 << 20;
+const MAX_CACHE_ENTRIES: usize = 128;
+const MAX_CACHE_FILES: usize = 4096;
+
+pub struct DecodedCache;
+impl DecodedCache {
+    fn path(key: &str) -> ConfigPath {
+        ConfigPath::new(&format!("{DECODED_FOLDER}/{}.bin", blake3::hash(key.as_bytes()).to_hex())).unwrap()
+    }
+
+    pub(crate) fn encode(source: &[u8;32], container: &crate::crypto::Container) -> Option<Vec<u8>> {
+        if !(1..=4).contains(&container.version) || container.files.len() > MAX_CACHE_FILES { return None; }
+        let mut len = 8usize + 32 + 4 + 4 + 32;
+        for (name, bytes) in &container.files {
+            if name.len() > 4096 { return None; }
+            len = len.checked_add(8)?.checked_add(name.len())?.checked_add(bytes.len())?;
+        }
+        if len > MAX_CACHE_FILE { return None; }
+        let mut out = Vec::with_capacity(len);
+        out.extend_from_slice(DECODED_MAGIC);
+        out.extend_from_slice(source);
+        out.extend_from_slice(&container.version.to_le_bytes());
+        out.extend_from_slice(&(container.files.len() as u32).to_le_bytes());
+        for (name, bytes) in &container.files {
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(bytes);
+        }
+        let check = blake3::hash(&out);
+        out.extend_from_slice(check.as_bytes());
+        Some(out)
+    }
+
+    pub(crate) fn decode(source: &[u8;32], bytes: &[u8]) -> Option<crate::crypto::Container> {
+        if !(80..=MAX_CACHE_FILE).contains(&bytes.len()) || bytes.get(..8)? != DECODED_MAGIC || bytes.get(8..40)? != source { return None; }
+        let end = bytes.len().checked_sub(32)?;
+        if blake3::hash(bytes.get(..end)?).as_bytes() != bytes.get(end..)? { return None; }
+        let version = u32::from_le_bytes(bytes.get(40..44)?.try_into().ok()?);
+        let count = u32::from_le_bytes(bytes.get(44..48)?.try_into().ok()?) as usize;
+        if !(1..=4).contains(&version) || count > MAX_CACHE_FILES { return None; }
+        let mut at = 48usize;
+        let mut files = Vec::with_capacity(count);
+        for _ in 0..count {
+            let name_len = u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize;
+            at = at.checked_add(4)?;
+            let file_len = u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize;
+            at = at.checked_add(4)?;
+            if name_len > 4096 || at.checked_add(name_len)?.checked_add(file_len)? > end { return None; }
+            let name = std::str::from_utf8(bytes.get(at..at+name_len)?).ok()?.to_owned();
+            at += name_len;
+            let file = bytes.get(at..at+file_len)?.to_vec();
+            at += file_len;
+            files.push((name,file));
+        }
+        if at != end { return None; }
+        Some(crate::crypto::Container { version, files })
+    }
+
+    pub fn get(files: &dyn mod_api::ConfigFiles, key: &str, source: &[u8;32]) -> Option<crate::crypto::Container> {
+        let path = Self::path(key);
+        let stat = files.stat(&path).ok()??;
+        if stat.kind != mod_api::ConfigEntryKind::File || stat.len > MAX_CACHE_FILE as u64 { return None; }
+        let bytes = files.read(&path).ok()?;
+        Self::decode(source, &bytes)
+    }
+
+    fn generated_name(name: &str) -> bool {
+        name.strip_suffix(".bin").is_some_and(|s| s.len()==64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    pub fn put(files: &dyn mod_api::ConfigFiles, key: &str, packet: &[u8]) {
+        if packet.len() > MAX_CACHE_FILE { return; }
+        let path = Self::path(key);
+        let folder = ConfigPath::new(DECODED_FOLDER).unwrap();
+        let mut after = None::<String>;
+        let mut entries = Vec::new();
+        // Only prune the generated cache itself, not model packs or settings.
+        loop {
+            let Ok(page) = files.list(&folder, after.as_deref(), 128) else { break; };
+            if page.is_empty() { break; }
+            after = page.last().map(|e|e.name.clone());
+            for entry in page {
+                if entry.stat.kind == mod_api::ConfigEntryKind::File && Self::generated_name(&entry.name) {
+                    let candidate = ConfigPath::new(&format!("{DECODED_FOLDER}/{}", entry.name)).unwrap();
+                    if candidate != path { entries.push((entry.stat.modified_millis, entry.stat.len, candidate)); }
+                }
+            }
+            if entries.len() > 1024 { return; }
+        }
+        entries.sort_by_key(|e|e.0);
+        let mut total = entries.iter().fold(0u64, |n,e| n.saturating_add(e.1));
+        let mut count = entries.len();
+        for (_, len, old) in entries {
+            if total.saturating_add(packet.len() as u64) <= MAX_CACHE_POOL && count < MAX_CACHE_ENTRIES { break; }
+            if files.delete(&old).is_ok() { total = total.saturating_sub(len); count -= 1; }
+        }
+        if total.saturating_add(packet.len() as u64) > MAX_CACHE_POOL || count >= MAX_CACHE_ENTRIES { return; }
+        if let Err(error) = files.write(&path, packet) {
+            log::warn!("ysm decoded-cache write skipped: {error}");
+        }
+    }
+}
+
+#[test]
+fn decoded_cache_matches_bytes_and_rejects_changes_corruption_and_truncation() {
+    let source = *blake3::hash(b"encrypted sample").as_bytes();
+    let container = crate::crypto::Container { version:3, files:vec![("decompressed".into(), vec![0,255,1,4,0,9])] };
+    let packet = DecodedCache::encode(&source,&container).unwrap();
+    let decoded = DecodedCache::decode(&source,&packet).unwrap();
+    assert_eq!(decoded.version,3);
+    assert_eq!(decoded.files,container.files);
+    assert!(DecodedCache::decode(blake3::hash(b"changed sample").as_bytes(),&packet).is_none());
+    let mut damaged = packet.clone(); damaged[57] ^= 1;
+    assert!(DecodedCache::decode(&source,&damaged).is_none());
+    assert!((0..packet.len()).all(|i|DecodedCache::decode(&source,&packet[..i]).is_none()));
+    assert_ne!(DecodedCache::path("local/a:b.ysm"),DecodedCache::path("local/a_b.ysm"));
+}

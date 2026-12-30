@@ -143,6 +143,9 @@ fn scan_root(host: &dyn ClientHost, root: Root, folder: &str, out: &mut Vec<(Str
                 format!("{folder}/{name}")
             };
             if is_dir {
+                // Private generated cache and access stamps are not source models.
+                if folder.is_empty() && root == Root::Local &&
+                    matches!(name.as_str(), "decoded-cache-v1" | "cache") { continue; }
                 if let Some((manifest, stamp)) = find_manifest_stamp(host, root, &rel) {
                     // A raw model folder is a model boundary: do not descend.
                     let key = format!("{}{rel}/{manifest}", root.prefix());
@@ -390,7 +393,7 @@ pub(crate) fn load(host: &dyn ClientHost, key: &str, bytes: &[u8]) -> Result<Mod
     let (root, rel) = split_key(key);
     let lower = rel.to_ascii_lowercase();
     if lower.ends_with(".mxc") || lower.ends_with(".ysm") {
-        return model::load_ysm(&id, bytes);
+        return model::load_ysm_cached(host, key, &id, bytes);
     }
     let mut files = if lower.ends_with(".zip") {
         extract_zip(bytes)?

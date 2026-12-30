@@ -280,6 +280,7 @@ fn parallel_layers<'a>(anims:&'a AnimFile,pre:bool)->Vec<&'a Animation>{
         if !animation.bones.is_empty()||!animation.timeline.is_empty(){found.push((i,name.as_str(),animation));}
     }
     for (i,name) in (if pre{PRE}else{POST}).into_iter().enumerate(){
+        if !anims.animations.is_empty() { break; }
         if present&(1u8<<i)!=0{continue}
         if let Some(a)=crate::default_animation::get(name){
             if !a.bones.is_empty()||!a.timeline.is_empty(){found.push((i as u32,name,a));}
@@ -290,7 +291,8 @@ fn parallel_layers<'a>(anims:&'a AnimFile,pre:bool)->Vec<&'a Animation>{
 }
 
 fn pick_first<'a>(anims: &'a AnimFile, names: &[&str]) -> Option<&'a Animation> {
-    names.iter().find_map(|name| anim_lookup(anims, name))
+    names.iter().find_map(|name| model_lookup(anims, name))
+        .or_else(|| names.iter().find_map(|name| crate::default_animation::get(name)))
 }
 
 fn tick_for(animation: &Animation, elapsed: f64) -> f64 {
@@ -525,14 +527,14 @@ pub fn choose<'a>(
             continue;
         }
         let key = format!("{prefix}:{kind}");
-        if let Some(animation) = anim_lookup(anims, &key) {
+        if let Some(animation) = model_lookup(anims, &key).or_else(|| anims.animations.is_empty().then(|| crate::default_animation::get(&key)).flatten()) {
             if !ordered.iter().any(|existing| existing.name == animation.name) {
                 ordered.push(animation);
             }
         }
     }
     if pose.swing_sword {
-        if let Some(animation) = anim_lookup(anims, "swing:sword") {
+        if let Some(animation) = model_lookup(anims, "swing:sword").or_else(|| anims.animations.is_empty().then(|| crate::default_animation::get("swing:sword")).flatten()) {
             if !ordered.iter().any(|existing| existing.name == animation.name) {
                 ordered.push(animation);
             }
@@ -546,11 +548,12 @@ pub fn choose<'a>(
         };
         let keyed = format!("{prefix}:{kind}");
         let animation = if !kind.is_empty() {
-            anim_lookup(anims, &keyed)
+            model_lookup(anims, &keyed).or_else(|| anims.animations.is_empty().then(|| crate::default_animation::get(&keyed)).flatten())
         } else {
             None
         }
-        .or_else(|| pick_first(anims, &[prefix, "use_mainhand"]));
+        .or_else(|| [prefix, "use_mainhand"].iter().find_map(|n| model_lookup(anims, n)))
+        .or_else(|| anims.animations.is_empty().then(|| pick_first(anims, &[prefix, "use_mainhand"])).flatten());
         if let Some(animation) = animation {
             if !ordered.iter().any(|existing| existing.name == animation.name) {
                 ordered.push(animation);
@@ -1008,8 +1011,9 @@ pub fn draw_world(
 ) {
     let allowed = subtree.map(|roots| subtree_mask(model, roots));
     let blocked = hidden.map(|roots| subtree_mask(model, roots));
-    let end=crate::retained::draw_prefix(id,model,world,visible,sprite,mirror_sprite,draw,allowed.as_deref(),blocked.as_deref());
-    draw_bone_range(model,world,visible,sprite,mirror_sprite,draw,allowed.as_deref(),blocked.as_deref(),end..model.bones.len());
+    // Default to the original renderer after reported iOS regression with kept meshes.
+    let _ = id;
+    draw_bone_range(model,world,visible,sprite,mirror_sprite,draw,allowed.as_deref(),blocked.as_deref(),0..model.bones.len());
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_bone_range(model:&Model,world:&[Affine],visible:&[bool],sprite:&str,mirror_sprite:Option<&str>,draw:&mut dyn BlockEntityDrawContext,
@@ -1206,7 +1210,9 @@ mod original_default_tests{
   assert!(std::ptr::eq(anim_lookup(&a,"walk").unwrap(),a.get("walk").unwrap()));
   assert_eq!(anim_lookup(&a,"run").unwrap().name,"animation.fox.run");
   assert!(!parallel_layers(&a,false).iter().any(|p|p.name=="parallel0"));
-  assert!(parallel_layers(&a,true).iter().any(|p|p.name=="pre_parallel0"));
+  assert!(parallel_layers(&a,true).is_empty()); // preserve authored controller stack
+  let authored=anim::parse(r#"{"animations":{"pre_parallel0":{"bones":{"Head":{"rotation":[0,1,0]}}}}}"#).unwrap();
+  assert_eq!(parallel_layers(&authored,true).len(),1);
   let b=anim::parse(r#"{"animations":{"animation.a.walk":{},"animation.b.walk":{}}}"#).unwrap();
   assert!(model_lookup(&b,"walk").is_none());assert_eq!(anim_lookup(&b,"walk").unwrap().name,"walk");
   assert!(model_lookup(&a,"idle").is_none());

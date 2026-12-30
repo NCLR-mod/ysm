@@ -476,11 +476,11 @@ const PREVIEW_W: u32 = 384;
 const PREVIEW_H: u32 = 480;
 /// Delay between animated preview frames (the actual frame is spread across
 /// several ticks when its rasterisation exceeds one tick's pixel budget).
-const PREVIEW_INTERVAL_MS: u64 = 60;
+const PREVIEW_INTERVAL_MS: u64 = 180;
 /// Approximate pixel fill work allowed per client tick for preview animation.
-const PREVIEW_PIXEL_BUDGET: u32 = 250_000;
+const PREVIEW_PIXEL_BUDGET: u32 = 100_000;
 /// Approximate pixel fill work allowed per client tick for a card thumbnail.
-const CARD_PIXEL_BUDGET: u32 = 250_000;
+const CARD_PIXEL_BUDGET: u32 = 100_000;
 /// How many finished card thumbnails to keep on the CPU.
 const CARD_CACHE_MAX: usize = 24;
 
@@ -695,10 +695,9 @@ fn ensure_preview_uploaded(host: &mut dyn ClientHost) {
                 with_state(|state| {
                     state.preview_uploaded =
                         Some((cache.model.clone(), cache.texture, cache.width, cache.height));
-                    // The chunked frame itself may have taken longer than the
-                    // frame interval; start the next frame on the next tick
-                    // instead of adding an extra idle gap on top.
-                    state.preview_last = millis.saturating_sub(PREVIEW_INTERVAL_MS);
+                    // Leave the actual refresh interval after completing a
+                    // frame; avoid continuously saturating the client tick.
+                    state.preview_last = millis;
                     state.preview_cache = Some(cache);
                 });
             }
@@ -811,6 +810,7 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
             }
         }
     });
+    let uploaded_cached = !cached_uploads.is_empty();
     for (slot, model, texture, pixels) in cached_uploads {
         let id = card_preview_id(slot);
         let Ok(identifier) = Identifier::parse(&id) else { continue; };
@@ -829,6 +829,7 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
         }
     }
 
+    if uploaded_cached { return; }
     // 2. Build at most one missing thumbnail per tick, split over ticks by the
     // same bounded rasterisation steps as the animated preview.
     let mut completed: Option<(usize, String, usize, Vec<u8>)> = None;
@@ -1043,28 +1044,27 @@ pub(crate) fn hidden_part_roots(state: &State, entry: &model::ModelEntry) -> Vec
     roots
 }
 
-/// Selected models are needed to restore the current player's appearance.
-    /// Other sources need parsing only when the full catalog is visible. Do
-    /// not decrypt unselected archives during normal gameplay (even standing
-    /// still) or while using the quick action roulette.
-fn pop_import(pending: &mut std::collections::VecDeque<String>, selected: Option<&str>, full_catalog: bool, tick: u64) -> Option<String> {
+/// Selected models are prioritized. Spread cataloguing across idle gameplay
+/// and full picker ticks; never queue it during movement or the quick wheel.
+fn pop_import(pending: &mut std::collections::VecDeque<String>, selected: Option<&str>, full_catalog: bool, idle: bool, tick: u64) -> Option<String> {
     if tick % 5 != 0 { return None; }
     if let Some(index) = pending.iter().position(|name| Some(sources::model_id_of(name).as_str()) == selected) {
         return pending.remove(index);
     }
-    if full_catalog { pending.pop_front() } else { None }
+    if (full_catalog && tick % 10 == 0) || (idle && tick % 20 == 0) {
+        pending.pop_front()
+    } else { None }
 }
 
 #[test]
-fn import_queue_never_decodes_unselected_models_during_gameplay() {
+fn import_queue_prioritises_selection_and_spreads_catalog_work() {
     let mut q = std::collections::VecDeque::from(["local/a.ysm".to_owned(), "local/b.ysm".to_owned(), "local/c.ysm".to_owned()]);
-    assert_eq!(pop_import(&mut q, Some("local/b"), false, 4), None);
-    assert_eq!(pop_import(&mut q, Some("local/b"), false, 5).as_deref(), Some("local/b.ysm"));
-    assert_eq!(pop_import(&mut q, Some("local/b"), false, 20), None);
-    assert_eq!(pop_import(&mut q, None, false, 40), None);
-    assert_eq!(q.len(), 2);
-    assert_eq!(pop_import(&mut q, None, true, 45).as_deref(), Some("local/a.ysm"));
-    assert_eq!(pop_import(&mut q, Some("local/c"), true, 50).as_deref(), Some("local/c.ysm"));
+    assert_eq!(pop_import(&mut q, Some("local/b"), false, false, 4), None);
+    assert_eq!(pop_import(&mut q, Some("local/b"), false, false, 5).as_deref(), Some("local/b.ysm"));
+    assert_eq!(pop_import(&mut q, Some("local/b"), false, false, 20), None);
+    assert_eq!(pop_import(&mut q, None, true, false, 25), None);
+    assert_eq!(pop_import(&mut q, None, false, true, 40).as_deref(), Some("local/a.ysm"));
+    assert_eq!(pop_import(&mut q, None, true, false, 50).as_deref(), Some("local/c.ysm"));
     assert!(q.is_empty());
 }
 
@@ -1514,8 +1514,6 @@ fn debug_lines(state: &State, _host: &dyn ClientHost) -> Vec<String> {
         lines.push(format!("原版默认动画：{} 个（仅缺失动作回退）",crate::default_animation::bank().animations.len()));
         if entry.anims.animations.is_empty(){lines.push("模型没有自带动画，使用原版默认动画补齐".to_owned());}
     }
-    let (chunks,faces,bones)=retained::stats();
-    lines.push(format!("原生网格：{} 批 / {} 面 / {} 骨骼已处理",chunks,faces,bones));
     if !state.pending.is_empty(){lines.push(format!("待加载模型：{}",state.pending.len()));}
     lines.push(format!(
         "缓存：热={} 冷={} 已清理={}",
@@ -3347,7 +3345,9 @@ impl Hooks for Ysm {
                 queue_files(state, files);
             }
             let full_catalog = host.mod_screen() == Some(MOD) && !state.quick_menu;
-            pop_import(&mut state.pending, state.selected.as_deref(), full_catalog, work_tick.into())
+            let idle = host.mod_screen()!=Some(MOD) &&
+                (!host.playing() || !state.preview_pose.as_ref().is_some_and(|p| p.walk_speed>0.05));
+            pop_import(&mut state.pending, state.selected.as_deref(), full_catalog, idle, work_tick)
         });
         let did_import=job.is_some();
         if let Some(name) = job {
@@ -3361,7 +3361,6 @@ impl Hooks for Ysm {
             log::info!("ysm import {id}: read={}ms decode_parse={}ms success={}",
                 after_read.saturating_sub(started), after_parse.saturating_sub(after_read), outcome.is_ok());
             if outcome.is_ok() {
-                retained::invalidate(host,&id);
                 let stale=with_state(|s|{
                     if s.active.as_ref().is_some_and(|active|active.model==id){s.anims.clear();s.active.take()}else{None}
                 });
@@ -3435,15 +3434,11 @@ impl Hooks for Ysm {
             // in the same tick. A catalog import also owns its tick budget.
             let already_active=state.active.as_ref().is_some_and(|a|state.selected.as_deref()==Some(a.model.as_str())&&state.texture_index==a.texture);
             if work_tick%5!=0&&!did_import{activate_textures(&mut *host,state);}
-            if already_active&&!did_import&&host.playing()&&host.mod_screen()!=Some(MOD)&&work_tick%5!=0{
-                if let Some(active)=state.active.as_ref(){
-                    if let Some(entry)=state.models.iter().find(|m|m.id==active.model){
-                        retained::maintain(host,&entry.id,&entry.geo,active.mirror.is_some());
-                    }
-                }else if !enabled(state,host){retained::clear_all(host);}
-            }
+            // Retained meshes were slower on the user's iOS device; do not
+            // allocate or submit them. The original quad path is restored.
+            let _ = already_active;
 
-            if work_tick%10==0{trim_decoded_textures(state);}
+            if work_tick%10==0 && host.mod_screen()!=Some(MOD){trim_decoded_textures(state);}
             if state.dirty && host.millis().saturating_sub(state.saved_at) > 400 {
                 state.dirty = false;
                 state.saved_at = host.millis();

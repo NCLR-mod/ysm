@@ -659,6 +659,10 @@ impl<'a> V4Cursor<'a> {
 /// Decodes a YSGP2 container: the chunk table plus every chunk's payload
 /// (`zstd` chunks decompressed, `raw` chunks copied).
 pub fn read_v4(data: &[u8]) -> Result<V4Container, String> {
+    read_v4_cached(data, None)
+}
+
+pub fn read_v4_cached(data: &[u8], cached: Option<Container>) -> Result<V4Container, String> {
     if !data.starts_with(&V4_MAGIC) {
         return Err("not a YSGP2 file".into());
     }
@@ -740,13 +744,23 @@ pub fn read_v4(data: &[u8]) -> Result<V4Container, String> {
     }
 
     let mut chunks = Vec::new();
+    let mut cached = cached.filter(|c| c.version == 4).map(|c| c.files.into_iter());
     for (index, (type_, encoding, offset, size, decode_size, hash)) in entries.iter().enumerate() {
         let stored = &data[*offset..*offset + *size];
+        let candidate = cached.as_mut().and_then(|entries| entries.next());
         let payload = if encoding == "zstd" {
             if *decode_size < 0 || *decode_size as usize > V4_MAX_DECODED_CHUNK {
                 return Err(format!("YSGP2 chunk {type_} has an invalid decode size"));
             }
-            let decoded = zstd_decompress(stored)?;
+            // Verify decoded bytes against the original authenticated chunk
+            // table. Never substitute a cached verification chunk, or a
+            // chunk whose original hash is absent.
+            let decoded = match candidate {
+                Some((name, payload)) if index != 0 && hash != &[0u8;32]
+                    && name == *type_ && payload.len() == *decode_size as usize
+                    && blake3::hash(&payload).as_bytes() == hash => payload,
+                _ => zstd_decompress(stored)?,
+            };
             if decoded.len() != *decode_size as usize {
                 return Err(format!(
                     "YSGP2 chunk {type_} decoded to {} bytes, expected {decode_size}",
@@ -801,4 +815,69 @@ pub fn read_v4(data: &[u8]) -> Result<V4Container, String> {
 /// Test-only helper: wash an obfuscated frame and decompress it.
 pub fn ysm_zstd_decode(data: &[u8]) -> Result<Vec<u8>, String> {
     zstd_decompress(&ysm_zstd_wash(data)?)
+}
+
+#[test]
+fn v4_cached_chunk_is_verified_against_original_and_bad_cache_falls_back() {
+    fn entry(out:&mut Vec<u8>, kind:&str, encoding:&str, len:usize, decoded:usize, hash:[u8;32]) {
+        out.push(kind.len() as u8);out.extend_from_slice(kind.as_bytes());
+        out.push(encoding.len() as u8);out.extend_from_slice(encoding.as_bytes());
+        out.extend_from_slice(&(len as i32).to_le_bytes());
+        out.extend_from_slice(&(decoded as i32).to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes()); out.push(0);out.extend_from_slice(&hash);
+    }
+    let plain=b"sample decoded geometry and animation data";
+    let mut compressed=vec![0x28,0xb5,0x2f,0xfd,0x20,plain.len() as u8];
+    let block=((plain.len() as u32)<<3)|1;
+    compressed.extend_from_slice(&block.to_le_bytes()[..3]);compressed.extend_from_slice(plain);
+    assert_eq!(zstd_decompress(&compressed).unwrap(),plain);
+    let mut table=Vec::new();
+    entry(&mut table,"verification","BLAKE3",34,34,[0;32]);
+    entry(&mut table,"sample","zstd",compressed.len(),plain.len(),*blake3::hash(plain).as_bytes());
+    let mut source=V4_MAGIC.to_vec();source.push(0);
+    let header=source.len();source.extend_from_slice(&64u16.to_le_bytes());
+    source.push(0);source.extend_from_slice(&1u16.to_le_bytes());source.extend_from_slice(&0u16.to_le_bytes());
+    source.extend_from_slice(&[0;13]);source.extend_from_slice(&[0;32]);
+    source.extend_from_slice(&0i16.to_le_bytes());source.extend_from_slice(&2i16.to_le_bytes());
+    source.extend_from_slice(&0i32.to_le_bytes());source.extend_from_slice(&(table.len() as i32).to_le_bytes());
+    assert_eq!(source.len()-header,64);
+    source.extend_from_slice(&table);
+    let digest=*blake3::hash(&source).as_bytes();source.extend_from_slice(&digest);source.extend_from_slice(&0u16.to_le_bytes());
+    source.extend_from_slice(&compressed);
+    let cold=read_v4(&source).unwrap();
+    let cache=Container{version:4,files:cold.chunks.clone()};
+    assert_eq!(read_v4_cached(&source,Some(cache)).unwrap().chunks,cold.chunks);
+    let mut bad=Container{version:4,files:cold.chunks.clone()};bad.files[1].1[0]^=1;
+    assert_eq!(read_v4_cached(&source,Some(bad)).unwrap().chunks,cold.chunks);
+    let mut modified=source.clone();modified[header+7]^=1;
+    assert!(read_v4_cached(&modified,Some(Container{version:4,files:cold.chunks})).is_err());
+}
+
+#[test]
+fn v1_decoded_cache_roundtrip_skips_repeated_aes_and_inflate() {
+    use aes::cipher::BlockEncryptMut;
+    use std::io::Write;
+    let plain: Vec<u8> = (0..(1024*1024)).map(|i|(i%251) as u8).collect();
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    zlib.write_all(&plain).unwrap();
+    let compressed = zlib.finish().unwrap();
+    let key = [3u8;16];let iv = [7u8;16];
+    let mut buffer=vec![0;compressed.len()+16];buffer[..compressed.len()].copy_from_slice(&compressed);
+    let encrypted=cbc::Encryptor::<aes::Aes128>::new_from_slices(&key,&iv).unwrap()
+        .encrypt_padded_mut::<Pkcs7>(&mut buffer,compressed.len()).unwrap().to_vec();
+    let name=b"main.json";let mut payload=Vec::new();
+    payload.extend_from_slice(&(name.len() as u32).to_be_bytes());payload.extend_from_slice(name);
+    payload.extend_from_slice(&(encrypted.len() as u32).to_be_bytes());payload.extend_from_slice(&key);
+    payload.extend_from_slice(&iv);payload.extend_from_slice(&encrypted);
+    let mut source=b"YSGP".to_vec();source.extend_from_slice(&1u32.to_be_bytes());
+    source.extend_from_slice(&md5_bytes(&payload));source.extend_from_slice(&payload);
+    let before=std::time::Instant::now();let cold=read(&source).unwrap();let cold_time=before.elapsed();
+    assert_eq!(cold.files[0].1,plain);
+    let digest=blake3::hash(&source);
+    let packet=crate::storage::DecodedCache::encode(digest.as_bytes(),&cold).unwrap();
+    let before=std::time::Instant::now();
+    let warm=crate::storage::DecodedCache::decode(digest.as_bytes(),&packet).unwrap();
+    let warm_time=before.elapsed();
+    assert_eq!(warm.files,cold.files);
+    println!("synthetic 1 MiB cold AES+inflate {cold_time:?}; warm cache validate+decode {warm_time:?} (no filesystem I/O)");
 }

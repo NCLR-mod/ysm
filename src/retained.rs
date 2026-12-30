@@ -248,18 +248,31 @@ fn sample_rig_retained_geometry_matches_legacy(){
  let make=||Cache{id:"test".into(),mirror:false,bones:2,next:2,kept_faces:first+second,chunks:vec![Chunk{start:0,end:2,bones:vec![0,1],faces:first+second,handle:Some(KeptModel::new(1,3)),id:None}]};
  *CACHE.lock().unwrap()=Some(make());
  let w=[Affine::IDENTITY;2];let v=[true,true];
+ // Even if an experimental cache exists, the production entry point now
+ // always uses the original drawing path. Test the dormant implementation
+ // separately so future experiments can still reuse its correctness tests.
+ let mut legacy=Draw{accept:true,..Default::default()};
+ crate::render::draw_world("test",&m,&w,&v,"sprite",None,&mut legacy,Some(&[1]),None);
+ assert_eq!((legacy.kept,legacy.quad,legacy.push,legacy.pop),(0,second,0,0));
+ let experimental=|world:&[Affine],visible:&[bool],draw:&mut Draw,subtree:Option<&[usize]>,hidden:Option<&[usize]>|{
+  let allowed=subtree.map(|roots|crate::render::subtree_mask(&m,roots));
+  let blocked=hidden.map(|roots|crate::render::subtree_mask(&m,roots));
+  let end=draw_prefix("test",&m,world,visible,"sprite",None,draw,allowed.as_deref(),blocked.as_deref());
+  crate::render::draw_bone_range(&m,world,visible,"sprite",None,draw,allowed.as_deref(),blocked.as_deref(),end..m.bones.len());
+ };
+
  let mut d=Draw{accept:true,..Default::default()};
- crate::render::draw_world("test",&m,&w,&v,"sprite",None,&mut d,Some(&[1]),None);
+ experimental(&w,&v,&mut d,Some(&[1]),None);
  assert_eq!((d.kept,d.quad,d.push,d.pop),(1,0,1,1));assert_eq!(d.vis,vec![false,true]);
  let mut d=Draw{accept:false,..Default::default()};
- crate::render::draw_world("test",&m,&w,&v,"sprite",None,&mut d,None,Some(&[0]));
+ experimental(&w,&v,&mut d,None,Some(&[0]));
  assert_eq!((d.kept,d.quad,d.push,d.pop),(1,second,1,1));
  let mut d=Draw{accept:true,..Default::default()};
- crate::render::draw_world("test",&m,&w,&[false,false],"sprite",None,&mut d,None,None);
+ experimental(&w,&[false,false],&mut d,None,None);
  assert_eq!((d.kept,d.quad),(0,0));
  let mut d=Draw{accept:true,..Default::default()};
  let shear=Affine::scale(2.,1.,1.).mul(&Affine::rotate_z(0.5));
- crate::render::draw_world("test",&m,&[Affine::IDENTITY,shear],&v,"sprite",None,&mut d,None,None);
+ experimental(&[Affine::IDENTITY,shear],&v,&mut d,None,None);
  assert_eq!((d.kept,d.quad),(0,first+second));
  *CACHE.lock().unwrap()=None;
 }

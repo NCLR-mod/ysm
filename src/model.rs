@@ -562,8 +562,51 @@ fn merge_anim_file(target: &mut AnimFile, source: AnimFile) {
 /// Decrypts a `.ysm` file and builds a model entry from its `main.json`, `main.animation.json`
 /// and `*.png` textures. `arm.json`/`arm.animation.json` are kept as files but not rendered yet.
 pub fn load_ysm(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
-    let result=load_ysm_inner(id, data).map_err(|error| corruption_hint(data, error));
-    if result.is_ok(){crate::default_animation::warm();}
+    crypto::read(data).and_then(|container| load_container(id, container))
+        .map_err(|error| corruption_hint(data, error))
+}
+
+/// Uses the same validated source data and model parser on a cold or warm load.
+pub fn load_ysm_cached(host: &dyn mod_api::ClientHost, key: &str, id: &str, data: &[u8]) -> Result<ModelEntry, String> {
+    use crate::storage::DecodedCache;
+    let digest = blake3::hash(data);
+    let cache = DecodedCache::get(host.data_files(), key, digest.as_bytes());
+    if let Some(cached) = cache {
+        let version = cached.version;
+        // V4 includes signatures and a chunk hash table. Re-run the original
+        // verification using the original input, skipping only decompression
+        // when a cached chunk matches its authenticated digest.
+        let verified = if data.starts_with(b"\xef\xbb\xbfYSGP2\n\n") {
+            crypto::read_v4_cached(data, Some(cached)).map(|c| crypto::Container { version:4, files:c.chunks })
+        } else if !crate::signature::strict() &&
+            (match version {
+                1 | 2 => data.get(..4) == Some(b"YSGP") &&
+                    data.get(4..8) == Some(version.to_be_bytes().as_slice()),
+                3 => data.starts_with(b"\xef\xbb\xbfYSGP") ||
+                    data.starts_with(b"YSGP\r\n\r\n") || data.starts_with(b"YSGP\n\n"),
+                _ => false,
+            }) {
+            Ok(cached)
+        } else {
+            Err("unknown cache format".to_owned())
+        };
+        if let Ok(entry) = verified.and_then(|c| load_container(id, c)) {
+            log::info!("ysm decoded-cache hit: {id}");
+            return Ok(entry);
+        }
+        // A bad cache is never a loading failure: decode and validate the
+        // original again; strict verification errors remain fatal.
+        log::warn!("ysm decoded-cache rejected: {id}");
+    }
+    let container = crypto::read(data).map_err(|e| corruption_hint(data,e))?;
+    let packet = DecodedCache::encode(digest.as_bytes(), &container);
+    let result = load_container(id, container).map_err(|e| corruption_hint(data,e));
+    if result.is_ok() {
+        if let Some(packet) = packet {
+            DecodedCache::put(host.data_files(), key, &packet);
+        }
+        log::info!("ysm decoded-cache cold: {id}");
+    }
     result
 }
 
@@ -588,8 +631,7 @@ fn corruption_hint(data: &[u8], error: String) -> String {
     }
 }
 
-fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
-    let container = crypto::read(data)?;
+fn load_container(id: &str, container: crypto::Container) -> Result<ModelEntry, String> {
     if container.version == 3 {
         let plain = container
             .files
@@ -717,7 +759,6 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
 /// textures) as found in V1/V2 containers, `.zip`/`.7z` archives and raw
 /// model folders.
 pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry, String> {
-    crate::default_animation::warm();
     let mut main_json: Option<Vec<u8>> = None;
     let mut anim_json: Option<Vec<u8>> = None;
     let mut arm_anim_json: Vec<Vec<u8>> = Vec::new();
