@@ -3,7 +3,9 @@
 //! `selection.json` is kept as the preference file for compatibility with
 //! existing installs; schema 1 adds settings, an animation override and a
 //! schema marker while still reading the original `{model,texture,stars}`
-//! layout. The `cache/` folder holds access stamps for loaded model sources;
+//! layout. Schema 2 drops the stale cross-session animation override. Schema
+//! 3 migrates the old alphabetically-sorted texture index to the model's real
+//! default texture. The `cache/` folder holds access stamps for loaded model sources;
 //! entries are swept in bounded pages so a tick never walks the whole folder.
 
 use mod_api::{ClientHost, ConfigPath};
@@ -12,7 +14,7 @@ use std::collections::HashMap;
 
 pub const PREF_FILE: &str = "selection.json";
 pub const CACHE_FOLDER: &str = "cache";
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 3;
 /// Hot pool: 24 h. Cold pool: 24-72 h. Older than 72 h is swept.
 pub const HOT_MS: u64 = 24 * 3600 * 1000;
 pub const COLD_MS: u64 = 72 * 3600 * 1000;
@@ -26,6 +28,9 @@ pub struct Preferences {
     pub stars: Vec<String>,
     pub settings: HashMap<String, bool>,
     pub anim_override: Option<String>,
+    /// True when loaded from schema < 3, where the texture index followed the
+    /// old alphabetical order (auxiliary `arrow` icon at slot 0).
+    pub legacy_texture: bool,
 }
 
 impl Preferences {
@@ -73,21 +78,30 @@ impl Preferences {
                     .collect()
             })
             .unwrap_or_default();
-        let anim_override = value
-            .get("anim_override")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        // Schema 1 persisted the debug animation override across launches; a
+        // stale value (e.g. "idle") froze both the preview and the world model
+        // in one animation. Drop it once when migrating to schema 2.
+        let schema = value.get("schema").and_then(Value::as_u64).unwrap_or(1);
+        let anim_override = if schema >= 2 {
+            value
+                .get("anim_override")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
         Self {
             model,
             texture,
             stars,
             settings,
             anim_override,
+            legacy_texture: schema < 3,
         }
     }
 
-    /// Writes schema-1 preferences atomically enough for a single-client file.
+    /// Writes schema-3 preferences atomically enough for a single-client file.
     pub fn save(&self, host: &dyn ClientHost) {
         let Ok(path) = ConfigPath::new(PREF_FILE) else {
             return;

@@ -47,6 +47,9 @@ pub struct Model {
     pub bones: Vec<Bone>,
     pub roots: Vec<usize>,
     pub uses_mirror: bool,
+    /// Lazily built animation-bone-name resolver; rebuilding four hash maps per
+    /// frame was a large share of the first-person/render cost for big models.
+    pub(crate) bone_lookup: std::sync::OnceLock<crate::render::BoneLookup>,
 }
 
 fn number(value: &Value, key: &str, default: f32) -> f32 {
@@ -245,6 +248,7 @@ pub fn parse(json: &str) -> Result<Model, String> {
         bones,
         roots,
         uses_mirror,
+        bone_lookup: std::sync::OnceLock::new(),
     })
 }
 

@@ -75,6 +75,72 @@ fn base_name(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_owned()
 }
 
+/// Texture name without a trailing image extension, so `ysm.json`'s
+/// `default_texture` (`res0`) and a stored file (`res0.png`) compare equal.
+fn texture_stem(name: &str) -> &str {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    if let Some((stem, extension)) = base.rsplit_once('.')
+        && ["png", "webp", "jpg", "jpeg"].iter().any(|ext| extension.eq_ignore_ascii_case(ext))
+    {
+        return stem;
+    }
+    base
+}
+
+/// Moves the metadata's default texture to index 0. V3 containers store the
+/// textures alphabetically, which put auxiliary 32x32 icons such as `arrow`
+/// before the real skin (e.g. `res0` / `丰川祥子`) because `a` sorts first.
+/// When a newly imported model has no usable `default_texture` metadata, fall
+/// back to its largest texture so icon sheets never hide the real skin.
+fn prioritize_default_texture(textures: &mut Vec<Texture>, default_name: Option<&str>) {
+    let mut position = None;
+    if let Some(want) = default_name.map(str::trim).filter(|name| !name.is_empty()) {
+        let want = want.trim_start_matches('#');
+        let want_stem = texture_stem(want);
+        position = textures.iter().position(|texture| {
+            texture.name.eq_ignore_ascii_case(want)
+                || texture_stem(&texture.name).eq_ignore_ascii_case(want_stem)
+        });
+    }
+    let position = position.or_else(|| {
+        textures
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, texture)| u64::from(texture.width) * u64::from(texture.height))
+            .map(|(index, _)| index)
+    });
+    if let Some(position) = position
+        && position > 0
+    {
+        textures[..=position].rotate_right(1);
+    }
+}
+
+/// Reads `default_texture` from a loose `ysm.json` manifest (V1/V2/V4/zip).
+fn default_texture_from_files(files: &[(String, Vec<u8>)]) -> Option<String> {
+    for (name, bytes) in files {
+        if base_name(&name.to_ascii_lowercase()) != "ysm.json" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            continue;
+        };
+        for pointer in [
+            "/properties/default_texture",
+            "/metadata/default_texture",
+            "/default_texture",
+            "/properties/defaultTexture",
+        ] {
+            if let Some(texture) = value.pointer(pointer).and_then(serde_json::Value::as_str)
+                && !texture.trim().is_empty()
+            {
+                return Some(texture.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn png_size(png: &[u8]) -> Result<(u32, u32), String> {
     let decoder = png::Decoder::new(std::io::Cursor::new(png));
     let reader = decoder.read_info().map_err(|e| format!("png: {e}"))?;
@@ -291,6 +357,7 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
         }
         textures.retain(|texture| texture.rgba.is_some());
         textures.sort_by(|a, b| a.name.cmp(&b.name));
+        prioritize_default_texture(&mut textures, Some(&content.meta.default_texture));
         geo.width_scale = if content.meta.width_scale > 0.0 {
             content.meta.width_scale
         } else {
@@ -313,6 +380,7 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
         let mut controllers = crate::controller::ControllerFile::default();
         let mut physics = crate::physics::PhysicsBank::default();
         attach_extras(&container.files, &mut geo, &mut controllers, &mut physics);
+        controllers.controllers.extend(content.controllers.controllers);
         let display = if geo.name.is_empty() {
             id.to_owned()
         } else {
@@ -324,8 +392,8 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
             geo,
             anims,
             textures,
-            controllers: crate::controller::ControllerFile::default(),
-            physics: crate::physics::PhysicsBank::default(),
+            controllers,
+            physics,
         });
     }
     if container.version == 4 {
@@ -342,6 +410,8 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
         }
         textures.retain(|texture| texture.rgba.is_some());
         textures.sort_by(|a, b| a.name.cmp(&b.name));
+        let default_texture = default_texture_from_files(&container.files);
+        prioritize_default_texture(&mut textures, default_texture.as_deref());
         let mut controllers = crate::controller::ControllerFile::default();
         let mut physics = crate::physics::PhysicsBank::default();
         attach_extras(&container.files, &mut geo, &mut controllers, &mut physics);
@@ -356,8 +426,8 @@ fn load_ysm_inner(id: &str, data: &[u8]) -> Result<ModelEntry, String> {
             geo,
             anims,
             textures,
-            controllers: crate::controller::ControllerFile::default(),
-            physics: crate::physics::PhysicsBank::default(),
+            controllers: controllers,
+            physics: physics,
         });
     }
     return load_files(id, container.files);
@@ -406,6 +476,8 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
     let mut physics = crate::physics::PhysicsBank::default();
     attach_extras(&files, &mut geo, &mut controllers, &mut physics);
     textures.sort_by(|a, b| a.name.cmp(&b.name));
+    let default_texture = default_texture_from_files(&files);
+    prioritize_default_texture(&mut textures, default_texture.as_deref());
     let display = if geo.name.is_empty() {
         id.to_owned()
     } else {
@@ -417,7 +489,7 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
         geo,
         anims,
         textures,
-        controllers: crate::controller::ControllerFile::default(),
-        physics: crate::physics::PhysicsBank::default(),
+        controllers,
+        physics,
     })
 }
