@@ -46,12 +46,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// This mod's id (its namespace, data folder and key registrations).
 const MOD: &str = "ysm";
-/// The key that opens the model picker.
+/// The key that opens the model picker; holding it opens the animation ring.
 const KEY_MENU: &str = "menu";
-/// The key held down to open the compact action / parts / interaction menu.
-const KEY_ACTION: &str = "action_menu";
-/// How long Z must be held before the quick menu opens.
+/// How long Y must be held before the animation ring menu opens.
 const LONG_PRESS_MS: u64 = 450;
+/// Number of animation sectors per page on the ring menu.
+const RING_SLOTS: usize = 8;
 /// The saved selection in the mod's data folder.
 const SELECTION_FILE: &str = "selection.json";
 /// A dynamic texture may be at most this wide (the atlas half's cap).
@@ -122,21 +122,22 @@ struct State {
     /// means only the character body (`AllBody`) is shown.
     parts_enabled: HashMap<String, Vec<String>>,
     anim_override: Option<String>,
-    /// Quick menu opened by holding Z: true while its compact screen is active.
+    /// Animation ring menu opened by holding Y: true while it is active.
     quick_menu: bool,
-    /// Quick menu tab: 0 actions, 1 extra parts, 2 special interactions.
-    quick_tab: u8,
-    /// Paged animation list index (shared by the Y action tab and quick menu).
+    /// Paged animation list index (shared by the Y action tab and ring menu).
     action_page: usize,
-    /// Paged extra-parts list index in the quick menu.
+    /// Paged extra-parts list index in the Y parts tab.
     part_page: usize,
-    /// Long-press state for the Z key.
-    z_hold_start: Option<u64>,
-    z_hold_fired: bool,
+    /// Long-press state for Y: short press toggles the model picker, holding
+    /// it opens the animation ring menu.
+    y_down_seen: bool,
+    y_hold_start: Option<u64>,
+    y_hold_fired: bool,
+    y_click_pending: bool,
     /// Two-pool cache occupancy and the last maintenance timestamp.
     cache_stats: storage::CacheStats,
     last_cache_sweep: u64,
-    /// Active menu tab: 0 models, 1 settings, 2 animation roulette, 3 debug.
+    /// Active menu tab: 0 models, 1 settings, 2 animation roulette, 3 debug, 4 extra parts.
     tab: u8,
     roulette_index: usize,
     /// Recorded physics snapshots (one JSON line per sample) for offline review.
@@ -216,11 +217,12 @@ impl Default for State {
             parts_enabled: HashMap::new(),
             anim_override: None,
             quick_menu: false,
-            quick_tab: 0,
             action_page: 0,
             part_page: 0,
-            z_hold_start: None,
-            z_hold_fired: false,
+            y_down_seen: false,
+            y_hold_start: None,
+            y_hold_fired: false,
+            y_click_pending: false,
             cache_stats: storage::CacheStats::default(),
             last_cache_sweep: 0,
             tab: 0,
@@ -1023,6 +1025,7 @@ struct Rects {
     all: [f32; 4],
     import: [f32; 4],
     actions: [f32; 4],
+    parts: [f32; 4],
     settings: [f32; 4],
     debug: [f32; 4],
     search: [f32; 4],
@@ -1038,12 +1041,13 @@ fn rects(at: &Layout) -> Rects {
         count: [x + 8.0 * UI_SCALE, y + 8.0 * UI_SCALE, 28.0 * UI_SCALE, 26.0 * UI_SCALE],
         texture: [x + 40.0 * UI_SCALE, y + 8.0 * UI_SCALE, 80.0 * UI_SCALE, 26.0 * UI_SCALE],
         star: [x + 124.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
-        star_category: [x + 316.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
-        all: [x + 346.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
-        import: [x + 376.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
-        actions: [x + 406.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
-        settings: [x + 436.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
-        debug: [x + 466.0 * UI_SCALE, y + 8.0 * UI_SCALE, 26.0 * UI_SCALE, 26.0 * UI_SCALE],
+        star_category: [x + 308.0 * UI_SCALE, y + 8.0 * UI_SCALE, 25.0 * UI_SCALE, 26.0 * UI_SCALE],
+        all: [x + 335.0 * UI_SCALE, y + 8.0 * UI_SCALE, 25.0 * UI_SCALE, 26.0 * UI_SCALE],
+        import: [x + 362.0 * UI_SCALE, y + 8.0 * UI_SCALE, 25.0 * UI_SCALE, 26.0 * UI_SCALE],
+        actions: [x + 389.0 * UI_SCALE, y + 8.0 * UI_SCALE, 25.0 * UI_SCALE, 26.0 * UI_SCALE],
+        parts: [x + 416.0 * UI_SCALE, y + 8.0 * UI_SCALE, 25.0 * UI_SCALE, 26.0 * UI_SCALE],
+        settings: [x + 443.0 * UI_SCALE, y + 8.0 * UI_SCALE, 25.0 * UI_SCALE, 26.0 * UI_SCALE],
+        debug: [x + 470.0 * UI_SCALE, y + 8.0 * UI_SCALE, 25.0 * UI_SCALE, 26.0 * UI_SCALE],
         search: [x + 166.0 * UI_SCALE, y + 10.0 * UI_SCALE, 136.0 * UI_SCALE, 22.0 * UI_SCALE],
         prev: [x + 216.0 * UI_SCALE, y + 258.0 * UI_SCALE, 76.0 * UI_SCALE, 24.0 * UI_SCALE],
         next: [x + 364.0 * UI_SCALE, y + 258.0 * UI_SCALE, 76.0 * UI_SCALE, 24.0 * UI_SCALE],
@@ -1062,15 +1066,16 @@ fn row_rect(at: &Layout, index: usize) -> [f32; 4] {
 }
 
 /// Feature toggle rows shown on the settings tab.
-const SETTING_KEYS: [(&str, &str); 8] = [
-    ("enabled", "启用玩家模型"),
-    ("hud", "左上角模型信息"),
-    ("arms", "第一人称手臂"),
-    ("sound", "动作音效"),
-    ("physics", "物理效果"),
-    ("physics_rec", "记录物理数据"),
-    ("strict_signature", "严格签名校验"),
-    ("debug", "调试追踪"),
+const SETTING_KEYS: [(&str, &str, bool); 9] = [
+    ("enabled", "启用玩家模型", true),
+    ("hud", "左上角模型信息", true),
+    ("arms", "第一人称手臂", true),
+    ("body", "第一人称身体", false),
+    ("sound", "动作音效", true),
+    ("physics", "物理效果", true),
+    ("physics_rec", "记录物理数据", true),
+    ("strict_signature", "严格签名校验", true),
+    ("debug", "调试追踪", true),
 ];
 
 fn signature_label(status: Option<crate::signature::Status>) -> &'static str {
@@ -1142,9 +1147,9 @@ fn draw_tab_content(
 ) {
     match state.tab {
         1 => {
-            for (index, (key, label)) in SETTING_KEYS.iter().enumerate() {
+            for (index, (key, label, default)) in SETTING_KEYS.iter().enumerate() {
                 let rect = row_rect(at, index);
-                let on = pref_bool(state, host, key, true);
+                let on = pref_bool(state, host, key, *default);
                 flat_button(
                     draw,
                     rect,
@@ -1174,6 +1179,51 @@ fn draw_tab_content(
                 let label = row.as_deref().unwrap_or("自动（按控制器）");
                 flat_button(draw, rect, label, inside(rect, mouse), active);
             }
+        }
+        4 => {
+            let entry = state
+                .selected
+                .as_deref()
+                .and_then(|id| state.models.iter().find(|m| m.id == id));
+            let parts = entry.map(|e| e.parts.as_slice()).unwrap_or(&[]);
+            let enabled = entry.map(|e| enabled_parts(state, &e.id)).unwrap_or(&[]);
+            let pages = page_count(parts.len(), 6);
+            let page = state.part_page.min(pages - 1);
+            for slot in 0..6 {
+                let Some(part) = parts.get(page * 6 + slot) else {
+                    break;
+                };
+                let rect = row_rect(at, slot);
+                let on = enabled.iter().any(|key| key == &part.key);
+                let label = fit_text(
+                    draw,
+                    &format!("{}：{}", part.label, if on { "开" } else { "关" }),
+                    rect[2] - 10.0,
+                );
+                flat_button(draw, rect, &label, inside(rect, mouse), on);
+            }
+            let row = row_rect(at, 6);
+            let half = (row[2] - 4.0) / 2.0;
+            let only_character = [row[0], row[1], half, row[3]];
+            let all_parts = [row[0] + half + 4.0, row[1], half, row[3]];
+            let enabled_count = parts
+                .iter()
+                .filter(|part| enabled.iter().any(|key| key == &part.key))
+                .count();
+            flat_button(
+                draw,
+                only_character,
+                "仅人物",
+                inside(only_character, mouse),
+                parts.is_empty() || enabled_count == 0,
+            );
+            flat_button(
+                draw,
+                all_parts,
+                "全部开启",
+                inside(all_parts, mouse),
+                !parts.is_empty() && enabled_count == parts.len(),
+            );
         }
         3 => {
             for (index, line) in debug_lines(state, host).iter().enumerate() {
@@ -1311,483 +1361,386 @@ fn draw_pager(
     );
 }
 
-struct QuickRects {
-    action_tab: [f32; 4],
-    parts_tab: [f32; 4],
-    interact_tab: [f32; 4],
+/// Geometry of the radial animation menu opened by holding Y. Shared by the
+/// renderer and the click hit-test so sectors and buttons always line up.
+struct RingLayout {
+    cx: f32,
+    cy: f32,
+    r_inner: f32,
+    r_outer: f32,
     close: [f32; 4],
+    parts: [f32; 4],
+    settings: [f32; 4],
+    prev: [f32; 4],
+    next: [f32; 4],
 }
 
-fn quick_rects(at: &Layout) -> QuickRects {
-    let s = UI_SCALE;
-    QuickRects {
-        action_tab: [at.x + 170.0 * s, at.y + 8.0 * s, 72.0 * s, 26.0 * s],
-        parts_tab: [at.x + 246.0 * s, at.y + 8.0 * s, 72.0 * s, 26.0 * s],
-        interact_tab: [at.x + 322.0 * s, at.y + 8.0 * s, 78.0 * s, 26.0 * s],
-        close: [at.x + 424.0 * s, at.y + 8.0 * s, 58.0 * s, 26.0 * s],
+fn ring_layout(width: f32, height: f32) -> RingLayout {
+    let cx = width / 2.0;
+    let cy = height / 2.0;
+    let r_outer = (width.min(height) * 0.36).clamp(120.0, 230.0);
+    let r_inner = r_outer * 0.56;
+    let footer_y = (cy + r_outer + 18.0).min(height - 38.0);
+    RingLayout {
+        cx,
+        cy,
+        r_inner,
+        r_outer,
+        close: [width - 76.0, 14.0, 62.0, 24.0],
+        parts: [14.0, 14.0, 58.0, 22.0],
+        settings: [78.0, 14.0, 58.0, 22.0],
+        prev: [cx - 132.0, footer_y, 76.0, 24.0],
+        next: [cx + 56.0, footer_y, 76.0, 24.0],
     }
 }
 
-fn toggle_setting(state: &mut State, host: &dyn ClientHost, key: &str, default: bool) {
-    let current = pref_bool(state, host, key, default);
-    state.settings.insert(key.to_owned(), !current);
-    state.dirty = true;
+fn ring_vertex(x: f32, y: f32, argb: u32) -> mod_api::GuiVertex {
+    mod_api::GuiVertex { pos: [x, y], argb }
 }
 
-/// Renders the compact menu opened by holding Z: animated preview on the left
-/// and actions / extra parts / special interactions on the right.
+/// Filled disc approximated with a triangle fan.
+fn draw_disc(draw: &mut dyn mod_api::DrawContext, cx: f32, cy: f32, radius: f32, argb: u32) {
+    let segments = 48usize;
+    let mut triangles = Vec::with_capacity(segments);
+    let mut previous = [cx + radius, cy];
+    for step in 1..=segments {
+        let angle = std::f32::consts::TAU * step as f32 / segments as f32;
+        let next = [cx + radius * angle.cos(), cy + radius * angle.sin()];
+        triangles.push([
+            ring_vertex(cx, cy, argb),
+            ring_vertex(previous[0], previous[1], argb),
+            ring_vertex(next[0], next[1], argb),
+        ]);
+        previous = next;
+    }
+    draw.triangles(&triangles);
+}
+
+/// One annular sector of the ring menu, from `a0` to `a1` radians.
+fn draw_ring_sector(
+    draw: &mut dyn mod_api::DrawContext,
+    cx: f32,
+    cy: f32,
+    r_inner: f32,
+    r_outer: f32,
+    a0: f32,
+    a1: f32,
+    argb: u32,
+) {
+    let segments = 4usize;
+    let mut triangles = Vec::with_capacity(segments * 2);
+    let point = |angle: f32, radius: f32| {
+        [
+            cx + radius * angle.cos(),
+            cy + radius * angle.sin(),
+        ]
+    };
+    for step in 0..segments {
+        let t0 = a0 + (a1 - a0) * step as f32 / segments as f32;
+        let t1 = a0 + (a1 - a0) * (step + 1) as f32 / segments as f32;
+        let p00 = point(t0, r_inner);
+        let p10 = point(t1, r_inner);
+        let p11 = point(t1, r_outer);
+        let p01 = point(t0, r_outer);
+        triangles.push([
+            ring_vertex(p00[0], p00[1], argb),
+            ring_vertex(p10[0], p10[1], argb),
+            ring_vertex(p11[0], p11[1], argb),
+        ]);
+        triangles.push([
+            ring_vertex(p00[0], p00[1], argb),
+            ring_vertex(p11[0], p11[1], argb),
+            ring_vertex(p01[0], p01[1], argb),
+        ]);
+    }
+    draw.triangles(&triangles);
+}
+
+/// Which ring sector (0..RING_SLOTS) the mouse is over, if any.
+fn ring_slot_at(rl: &RingLayout, mouse: [f32; 2]) -> Option<usize> {
+    let dx = mouse[0] - rl.cx;
+    let dy = mouse[1] - rl.cy;
+    let distance = (dx * dx + dy * dy).sqrt();
+    if distance < rl.r_inner || distance > rl.r_outer {
+        return None;
+    }
+    let step = std::f32::consts::TAU / RING_SLOTS as f32;
+    let relative = (dy.atan2(dx) + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
+    Some(((relative + step / 2.0) / step).floor() as usize % RING_SLOTS)
+}
+
+/// Draws the radial animation selector opened by holding Y: a full-screen
+/// dark overlay, a central animated preview and eight animation sectors
+/// around it. Pages cycle through all animations included in the model.
 fn draw_quick_menu(
     draw: &mut dyn mod_api::DrawContext,
-    host: &dyn ClientHost,
+    _host: &dyn ClientHost,
     state: &mut State,
-    at: &Layout,
+    _at: &Layout,
     mouse: [f32; 2],
 ) {
-    let s = UI_SCALE;
-    let areas = rects(at);
-    let qr = quick_rects(at);
+    let [width, height] = draw.size();
+    let rl = ring_layout(width, height);
     let selected_entry = state
         .selected
         .as_deref()
         .and_then(|id| state.models.iter().find(|model| model.id == id));
+    let rows = animation_entries(selected_entry);
+    let pages = page_count(rows.len(), RING_SLOTS);
+    let page = state.action_page.min(pages - 1);
+    state.action_page = page;
 
-    // Clamp the current page before borrowing model data for drawing.
-    if state.quick_tab == 0 {
-        let pages = page_count(animation_entries(selected_entry).len(), 7);
-        state.action_page = state.action_page.min(pages - 1);
-    } else if state.quick_tab == 1 {
-        let parts = selected_entry.map(|entry| entry.parts.len()).unwrap_or(0);
-        let pages = page_count(parts, 6);
-        state.part_page = state.part_page.min(pages - 1);
-    }
+    draw.fill([0.0, 0.0, width, height], OVERLAY);
 
-    draw.fill([0.0, 0.0, draw.size()[0], draw.size()[1]], OVERLAY);
-    draw.fill([at.x, at.y, PANEL_W, PANEL_H], GAP_BG);
-    draw.fill([at.x, at.y, 158.0 * s, PANEL_H], BG);
-    draw.fill(
-        [at.x + 164.0 * s, at.y, PANEL_W - 164.0 * s, PANEL_H],
-        BG,
-    );
-
-    // Left: animated preview of the selected model, with a summary underneath.
-    let _ = draw.push_clip(at.preview_clip());
-    let preview = state
-        .preview_uploaded
-        .as_ref()
-        .map(|(_, _, width, height)| (*width, *height));
-    if let Some((width, height)) = preview {
-        draw.sprite(
-            PREVIEW_ID,
-            [0.0, 0.0, width as f32, height as f32],
-            at.preview_sprite_dst(width, height),
-            None,
-        );
-    } else {
-        let label = "暂无预览";
-        let width = draw.text_width(label);
-        let clip = at.preview_clip();
-        draw.text(
-            label,
-            [
-                clip[0] + (clip[2] - width) / 2.0,
-                clip[1] + clip[3] / 2.0 - 4.0,
-            ],
-            GRAY,
-            false,
-        );
-    }
-    let _ = draw.pop_clip();
-
-    let left_width = 140.0 * s;
+    // Header: model name, page hint.
     let model_name = selected_entry
         .map(|entry| entry.display.as_str())
         .unwrap_or("未选择模型");
-    let lines = wrap_lines(draw, model_name, left_width, 2);
-    let mut line_y = at.y + 226.0 * s;
-    for line in &lines {
-        let line = fit_text(draw, line, left_width);
-        let width = draw.text_width(&line);
-        draw.text(
-            &line,
-            [at.x + (158.0 * s - width) / 2.0, line_y],
-            CREAM,
-            false,
-        );
-        line_y += 10.0 * s;
-    }
-    let action_text = format!(
-        "动作：{}",
-        state.anim_override.as_deref().unwrap_or("自动")
-    );
-    let action_text = fit_text(draw, &action_text, left_width);
+    let title = format!("动画选择 · {model_name}");
+    let title = fit_text(draw, &title, (width - 280.0).max(120.0));
+    let title_width = draw.text_width(&title);
+    let title_y = (rl.cy - rl.r_outer - 40.0).max(42.0);
     draw.text(
-        &action_text,
-        [at.x + 9.0 * s, at.y + 250.0 * s],
-        GRAY,
+        &title,
+        [rl.cx - title_width / 2.0, title_y],
+        CREAM,
         false,
     );
-    let enabled_count = selected_entry
-        .map(|entry| {
-            let enabled = enabled_parts(state, &entry.id);
-            entry
-                .parts
-                .iter()
-                .filter(|part| enabled.iter().any(|key| key == &part.key))
-                .count()
-        })
-        .unwrap_or(0);
-    let part_text = if enabled_count == 0 {
-        "部件：仅人物".to_owned()
-    } else {
-        format!("部件：开启 {enabled_count} 个")
-    };
+    let hint = "点击圆环选择动作 · 滚轮或按钮翻页 · Esc/Y 关闭";
+    let hint_width = draw.text_width(hint);
     draw.text(
-        &fit_text(draw, &part_text, left_width),
-        [at.x + 9.0 * s, at.y + 263.0 * s],
-        GRAY,
-        false,
-    );
-    draw.text(
-        "长按 Z 快捷菜单",
-        [at.x + 9.0 * s, at.y + 286.0 * s],
+        hint,
+        [rl.cx - hint_width / 2.0, title_y + 13.0],
         DEBUG_GRAY,
         false,
     );
 
-    // Right top tabs and close button.
-    flat_button(
+    // Center disc and animated character preview.
+    draw_disc(draw, rl.cx, rl.cy, rl.r_inner - 5.0, 0xFF_1A_1A_1E);
+    draw_disc(draw, rl.cx, rl.cy, rl.r_inner - 8.0, 0xFF_24_24_28);
+    let preview = state
+        .preview_uploaded
+        .as_ref()
+        .map(|(_, _, width, height)| (*width, *height));
+    if let Some((pw, ph)) = preview {
+        let max_w = rl.r_inner * 1.22;
+        let max_h = rl.r_inner * 1.38;
+        let scale = (max_w / pw as f32).min(max_h / ph as f32);
+        let dw = pw as f32 * scale;
+        let dh = ph as f32 * scale;
+        draw.sprite(
+            PREVIEW_ID,
+            [0.0, 0.0, pw as f32, ph as f32],
+            [rl.cx - dw / 2.0, rl.cy - dh / 2.0 - 5.0, dw, dh],
+            None,
+        );
+    } else {
+        let label = if selected_entry.is_some() { "暂无预览" } else { "未选择模型" };
+        let label_width = draw.text_width(label);
+        draw.text(
+            label,
+            [rl.cx - label_width / 2.0, rl.cy - 10.0],
+            GRAY,
+            false,
+        );
+    }
+    let current = state.anim_override.as_deref().unwrap_or("自动（按控制器）");
+    let current_label = fit_text(
         draw,
-        qr.action_tab,
-        "动作",
-        inside(qr.action_tab, mouse),
-        state.quick_tab == 0,
+        &format!("当前：{current}"),
+        (rl.r_inner * 1.45).max(80.0),
     );
-    flat_button(
-        draw,
-        qr.parts_tab,
-        "部件",
-        inside(qr.parts_tab, mouse),
-        state.quick_tab == 1,
+    let current_width = draw.text_width(&current_label);
+    draw.text(
+        &current_label,
+        [rl.cx - current_width / 2.0, rl.cy + rl.r_inner * 0.72],
+        GRAY,
+        false,
     );
-    flat_button(
-        draw,
-        qr.interact_tab,
-        "交互",
-        inside(qr.interact_tab, mouse),
-        state.quick_tab == 2,
-    );
-    flat_button(draw, qr.close, "关闭", inside(qr.close, mouse), false);
 
-    match state.quick_tab {
-        0 => {
-            let rows = animation_entries(selected_entry);
-            let pages = page_count(rows.len(), 7);
-            let page = state.action_page.min(pages - 1);
-            for slot in 0..7 {
-                let Some(row) = rows.get(page * 7 + slot) else {
-                    break;
-                };
-                let rect = row_rect(at, slot);
-                let active = match row {
-                    None => state.anim_override.is_none(),
-                    Some(name) => state.anim_override.as_deref() == Some(name.as_str()),
-                };
-                let label = row.as_deref().unwrap_or("自动（按控制器）");
-                let label = fit_text(draw, label, rect[2] - 10.0);
-                flat_button(draw, rect, &label, inside(rect, mouse), active);
-            }
-            draw_pager(draw, at, page, pages, mouse, areas.prev, areas.next);
-        }
-        1 => {
-            let parts = selected_entry
-                .map(|entry| entry.parts.as_slice())
-                .unwrap_or(&[]);
-            let enabled = selected_entry
-                .map(|entry| enabled_parts(state, &entry.id))
-                .unwrap_or(&[]);
-            let pages = page_count(parts.len(), 6);
-            let page = state.part_page.min(pages - 1);
-            for slot in 0..6 {
-                let Some(part) = parts.get(page * 6 + slot) else {
-                    break;
-                };
-                let rect = row_rect(at, slot);
-                let on = enabled.iter().any(|key| key == &part.key);
-                let label = fit_text(
-                    draw,
-                    &format!("{}：{}", part.label, if on { "开" } else { "关" }),
-                    rect[2] - 10.0,
-                );
-                flat_button(draw, rect, &label, inside(rect, mouse), on);
-            }
-            let row = row_rect(at, 6);
-            let half = (row[2] - 4.0) / 2.0;
-            let only_character = [row[0], row[1], half, row[3]];
-            let all_parts = [row[0] + half + 4.0, row[1], half, row[3]];
-            let enabled_count = parts
-                .iter()
-                .filter(|part| enabled.iter().any(|key| key == &part.key))
-                .count();
-            flat_button(
-                draw,
-                only_character,
-                "仅人物",
-                inside(only_character, mouse),
-                parts.is_empty() || enabled_count == 0,
-            );
-            flat_button(
-                draw,
-                all_parts,
-                "全部开启",
-                inside(all_parts, mouse),
-                !parts.is_empty() && enabled_count == parts.len(),
-            );
-            draw_pager(draw, at, page, pages, mouse, areas.prev, areas.next);
-            let status = if parts.is_empty() {
-                "当前模型没有额外模型".to_owned()
-            } else {
-                format!("已开启 {enabled_count}/{} 个部件（默认仅人物）", parts.len())
-            };
+    // Ring sectors.
+    let step = std::f32::consts::TAU / RING_SLOTS as f32;
+    let gap = 0.045;
+    let hovered = ring_slot_at(&rl, mouse);
+    let label_radius = (rl.r_inner + rl.r_outer) / 2.0;
+    let label_max = (rl.r_outer - rl.r_inner) * 0.94;
+    for slot in 0..RING_SLOTS {
+        let center = -std::f32::consts::FRAC_PI_2 + slot as f32 * step;
+        let row = rows.get(page * RING_SLOTS + slot);
+        let selected = match row {
+            Some(None) => state.anim_override.is_none(),
+            Some(Some(name)) => state.anim_override.as_deref() == Some(name.as_str()),
+            None => false,
+        };
+        let hover = hovered == Some(slot) && row.is_some();
+        let color = if selected {
+            CARD_SELECTED
+        } else if row.is_none() {
+            0xA0_24_24_28
+        } else if hover {
+            0xFF_55_52_52
+        } else {
+            CARD_BG
+        };
+        draw_ring_sector(
+            draw,
+            rl.cx,
+            rl.cy,
+            rl.r_inner,
+            rl.r_outer,
+            center - step / 2.0 + gap,
+            center + step / 2.0 - gap,
+            color,
+        );
+        if let Some(row) = row {
+            let label = row.as_deref().unwrap_or("自动");
+            let label = fit_text(draw, label, label_max);
+            let label_width = draw.text_width(&label);
+            let lx = rl.cx + label_radius * center.cos() - label_width / 2.0;
+            let ly = rl.cy + label_radius * center.sin() - 4.0;
             draw.text(
-                &fit_text(draw, &status, 316.0 * s),
-                [at.x + 170.0 * s, at.y + 298.0 * s],
-                GRAY,
-                false,
-            );
-        }
-        _ => {
-            let texture_name = selected_entry
-                .and_then(|entry| entry.textures.get(state.texture_index))
-                .map(|texture| texture.name.clone())
-                .unwrap_or_else(|| "无".to_owned());
-            let next_model = if state.models.len() < 2 {
-                "仅一个模型".to_owned()
-            } else {
-                let next = match state
-                    .selected
-                    .as_deref()
-                    .and_then(|id| state.models.iter().position(|model| model.id == id))
-                {
-                    Some(index) => (index + 1) % state.models.len(),
-                    None => 0,
-                };
-                state.models[next].display.clone()
-            };
-            let arms_on = pref_bool(state, host, "arms", true);
-            let body_on = pref_bool(state, host, "body", false);
-            let hud_on = pref_bool(state, host, "hud", true);
-            let labels: Vec<String> = vec![
-                "重置动作（自动）".to_owned(),
-                format!("切换贴图（{}）", texture_name),
-                format!("切换模型（{}）", next_model),
-                format!("第一人称手臂：{}", if arms_on { "开" } else { "关" }),
-                format!("第一人称身体：{}", if body_on { "开" } else { "关" }),
-                format!("左上角模型信息：{}", if hud_on { "开" } else { "关" }),
-                "关闭快捷菜单".to_owned(),
-            ];
-            let actives = [
-                state.anim_override.is_none(),
-                false,
-                false,
-                arms_on,
-                body_on,
-                hud_on,
-                false,
-            ];
-            for (index, label) in labels.iter().enumerate() {
-                let rect = row_rect(at, index);
-                let label = fit_text(draw, label, rect[2] - 10.0);
-                flat_button(draw, rect, &label, inside(rect, mouse), actives[index]);
-            }
-            draw.text(
-                "部件页默认仅显示人物，可按需开启额外模型",
-                [at.x + 170.0 * s, at.y + 298.0 * s],
-                DEBUG_GRAY,
+                &label,
+                [lx, ly],
+                if selected { 0xFF_1B_1B_1F } else { CREAM },
                 false,
             );
         }
     }
+
+    // Pager below the ring.
+    if pages > 1 {
+        flat_button(
+            draw,
+            rl.prev,
+            "上一页",
+            inside(rl.prev, mouse),
+            false,
+        );
+        flat_button(
+            draw,
+            rl.next,
+            "后一页",
+            inside(rl.next, mouse),
+            false,
+        );
+        let info = format!("{}/{}", page + 1, pages);
+        let info_width = draw.text_width(&info);
+        draw.text(
+            &info,
+            [rl.cx - info_width / 2.0, rl.prev[1] + 7.0],
+            CREAM,
+            false,
+        );
+    }
+
+    // Corner shortcuts: parts/settings open the full screen on those tabs;
+    // close leaves the ring.
+    flat_button(
+        draw,
+        rl.parts,
+        "部件",
+        inside(rl.parts, mouse),
+        false,
+    );
+    flat_button(
+        draw,
+        rl.settings,
+        "设置",
+        inside(rl.settings, mouse),
+        false,
+    );
+    flat_button(
+        draw,
+        rl.close,
+        "关闭",
+        inside(rl.close, mouse),
+        false,
+    );
 }
 
-/// Handles a click inside the compact quick menu. Returns true when the click
-/// was inside the panel (consumed by this screen).
+/// Handles a click while the animation ring is open. Every click is consumed
+/// by the ring screen; clicking outside the ring closes it.
 fn quick_menu_click(
     state: &mut State,
-    host: &dyn ClientHost,
-    at: &Layout,
+    _host: &dyn ClientHost,
+    _at: &Layout,
+    width: f32,
+    height: f32,
     mouse: [f32; 2],
 ) -> bool {
-    if !inside(at.panel(), mouse) {
-        return false;
-    }
-    let qr = quick_rects(at);
-    if inside(qr.close, mouse) {
+    let rl = ring_layout(width, height);
+    if inside(rl.close, mouse) {
         CLOSE_REQUIRED.store(true, Ordering::Relaxed);
         return true;
     }
-    if inside(qr.action_tab, mouse) {
-        state.quick_tab = 0;
+    if inside(rl.parts, mouse) {
+        state.quick_menu = false;
+        state.tab = 4;
         return true;
     }
-    if inside(qr.parts_tab, mouse) {
-        state.quick_tab = 1;
+    if inside(rl.settings, mouse) {
+        state.quick_menu = false;
+        state.tab = 1;
         return true;
     }
-    if inside(qr.interact_tab, mouse) {
-        state.quick_tab = 2;
-        return true;
-    }
-    let areas = rects(at);
-    match state.quick_tab {
-        0 => {
-            let selected = state
-                .selected
-                .as_deref()
-                .and_then(|id| state.models.iter().find(|model| model.id == id));
-            let rows = animation_entries(selected);
-            let pages = page_count(rows.len(), 7);
-            let page = state.action_page.min(pages - 1);
-            if inside(areas.prev, mouse) {
-                if page > 0 {
-                    state.action_page = page - 1;
-                }
-                return true;
-            }
-            if inside(areas.next, mouse) {
-                if page + 1 < pages {
-                    state.action_page = page + 1;
-                }
-                return true;
-            }
-            for slot in 0..7 {
-                if !inside(row_rect(at, slot), mouse) {
-                    continue;
-                }
-                let Some(row) = rows.get(page * 7 + slot) else {
-                    return true;
-                };
-                state.anim_override = row.clone();
-                state.preview_last = 0;
-                state.dirty = true;
-                return true;
-            }
+    let selected_entry = state
+        .selected
+        .as_deref()
+        .and_then(|id| state.models.iter().find(|model| model.id == id));
+    let rows = animation_entries(selected_entry);
+    let pages = page_count(rows.len(), RING_SLOTS);
+    let page = state.action_page.min(pages - 1);
+    if pages > 1 && inside(rl.prev, mouse) {
+        if page > 0 {
+            state.action_page = page - 1;
         }
-        1 => {
-            let selected = state
-                .selected
-                .clone()
-                .and_then(|id| state.models.iter().position(|model| model.id == id));
-            let Some(model_index) = selected else {
-                return true;
-            };
-            let model_id = state.models[model_index].id.clone();
-            let part_count = state.models[model_index].parts.len();
-            let pages = page_count(part_count, 6);
-            let page = state.part_page.min(pages - 1);
-            if inside(areas.prev, mouse) {
-                if page > 0 {
-                    state.part_page = page - 1;
-                }
-                return true;
-            }
-            if inside(areas.next, mouse) {
-                if page + 1 < pages {
-                    state.part_page = page + 1;
-                }
-                return true;
-            }
-            for slot in 0..6 {
-                if !inside(row_rect(at, slot), mouse) {
-                    continue;
-                }
-                let index = page * 6 + slot;
-                if let Some(part) = state.models[model_index].parts.get(index) {
-                    let key = part.key.clone();
-                    toggle_part(state, &model_id, &key);
-                }
-                return true;
-            }
-            let row = row_rect(at, 6);
-            let half = (row[2] - 4.0) / 2.0;
-            let only_character = [row[0], row[1], half, row[3]];
-            let all_parts = [row[0] + half + 4.0, row[1], half, row[3]];
-            if inside(only_character, mouse) {
-                set_model_parts(state, &model_id, Vec::new());
-                return true;
-            }
-            if inside(all_parts, mouse) {
-                let keys = state.models[model_index]
-                    .parts
-                    .iter()
-                    .map(|part| part.key.clone())
-                    .collect();
-                set_model_parts(state, &model_id, keys);
-                return true;
-            }
+        return true;
+    }
+    if pages > 1 && inside(rl.next, mouse) {
+        if page + 1 < pages {
+            state.action_page = page + 1;
         }
-        _ => {
-            for slot in 0..7 {
-                if !inside(row_rect(at, slot), mouse) {
-                    continue;
-                }
-                match slot {
-                    0 => {
-                        state.anim_override = None;
-                        state.preview_last = 0;
-                        state.dirty = true;
-                    }
-                    1 => cycle_texture(state),
-                    2 => cycle_model(state),
-                    3 => toggle_setting(state, host, "arms", true),
-                    4 => toggle_setting(state, host, "body", false),
-                    5 => toggle_setting(state, host, "hud", true),
-                    6 => {
-                        CLOSE_REQUIRED.store(true, Ordering::Relaxed);
-                    }
-                    _ => {}
-                }
-                return true;
-            }
+        return true;
+    }
+    if pages > 1
+        && mouse[1] >= rl.prev[1]
+        && mouse[1] <= rl.prev[1] + rl.prev[3]
+        && mouse[0] >= rl.prev[0]
+        && mouse[0] <= rl.next[0] + rl.next[2]
+    {
+        // Page readout between the pager buttons.
+        return true;
+    }
+    let dx = mouse[0] - rl.cx;
+    let dy = mouse[1] - rl.cy;
+    let distance = (dx * dx + dy * dy).sqrt();
+    if distance > rl.r_outer {
+        CLOSE_REQUIRED.store(true, Ordering::Relaxed);
+        return true;
+    }
+    if let Some(slot) = ring_slot_at(&rl, mouse) {
+        if let Some(row) = rows.get(page * RING_SLOTS + slot) {
+            state.anim_override = row.clone();
+            state.preview_last = 0;
+            state.dirty = true;
         }
     }
     true
 }
 
-/// Scroll wheel over the right-hand list pages through actions / parts.
-fn quick_menu_scroll(state: &mut State, at: &Layout, mouse: [f32; 2], wheel: f64) -> bool {
-    if !inside(at.grid(), mouse) {
-        return false;
-    }
-    let forward = wheel < 0.0;
-    let backward = wheel > 0.0;
-    match state.quick_tab {
-        0 => {
-            let selected = state
-                .selected
-                .as_deref()
-                .and_then(|id| state.models.iter().find(|model| model.id == id));
-            let pages = page_count(animation_entries(selected).len(), 7);
-            if backward && state.action_page > 0 {
-                state.action_page -= 1;
-            } else if forward && state.action_page + 1 < pages {
-                state.action_page += 1;
-            }
-        }
-        1 => {
-            let part_count = state
-                .selected
-                .as_deref()
-                .and_then(|id| state.models.iter().find(|model| model.id == id))
-                .map(|entry| entry.parts.len())
-                .unwrap_or(0);
-            let pages = page_count(part_count, 6);
-            if backward && state.part_page > 0 {
-                state.part_page -= 1;
-            } else if forward && state.part_page + 1 < pages {
-                state.part_page += 1;
-            }
-        }
-        _ => {}
+/// Wheel over the ring pages through animation choices.
+fn quick_menu_scroll(state: &mut State, _at: &Layout, _mouse: [f32; 2], wheel: f64) -> bool {
+    let selected_entry = state
+        .selected
+        .as_deref()
+        .and_then(|id| state.models.iter().find(|model| model.id == id));
+    let rows = animation_entries(selected_entry);
+    let pages = page_count(rows.len(), RING_SLOTS);
+    let page = state.action_page.min(pages - 1);
+    if wheel > 0.0 && page > 0 {
+        state.action_page = page - 1;
+    } else if wheel < 0.0 && page + 1 < pages {
+        state.action_page = page + 1;
     }
     true
 }
@@ -1913,27 +1866,6 @@ fn cycle_texture(state: &mut State) {
     }
 }
 
-/// Switches to the next loaded model (wrapping around), used by the quick
-/// menu's special-interaction page.
-fn cycle_model(state: &mut State) {
-    if state.models.is_empty() {
-        return;
-    }
-    let next = match state
-        .selected
-        .as_deref()
-        .and_then(|id| state.models.iter().position(|model| model.id == id))
-    {
-        Some(index) => (index + 1) % state.models.len(),
-        None => 0,
-    };
-    let id = state.models[next].id.clone();
-    select_model(state, &id);
-    state.preview_last = 0;
-    state.action_page = 0;
-    state.part_page = 0;
-}
-
 /// Word-wraps `text` to lines no wider than `limit` GUI pixels, at most
 /// `max_lines` of them (`font.split`).
 fn wrap_lines(
@@ -1976,10 +1908,8 @@ pub struct Ysm;
 impl Hooks for Ysm {
     fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
         let _ = registrar.register_key_mapping(
-            KeyRegistration::new(KEY_MENU, "key.keyboard.y").label("玩家模型界面"),
-        );
-        let _ = registrar.register_key_mapping(
-            KeyRegistration::new(KEY_ACTION, "key.keyboard.z").label("快捷菜单（长按）"),
+            KeyRegistration::new(KEY_MENU, "key.keyboard.y")
+                .label("玩家模型界面（长按动画圆环）"),
         );
         let _ = registrar.register_setting(
             SettingSpec::toggle("enabled", "启用玩家模型", true)
@@ -2028,8 +1958,10 @@ impl Hooks for Ysm {
             with_state(|state| {
                 state.quick_menu = false;
                 state.preview_last = 0;
-                state.z_hold_start = None;
-                state.z_hold_fired = false;
+                state.y_down_seen = false;
+                state.y_hold_start = None;
+                state.y_hold_fired = false;
+                state.y_click_pending = false;
             });
         }
         // Two-pool cache sweep, bounded to one small batch every 10 seconds.
@@ -2050,40 +1982,68 @@ impl Hooks for Ysm {
                 }
             });
         }
-        if host.consume_click(MOD, KEY_MENU) {
-            if host.mod_screen() == Some(MOD) {
-                host.mod_screen_close(MOD);
-            } else {
+        // Y toggles the model picker on a short press; holding it for 450 ms
+        // opens the radial animation selector instead. Short presses fire on
+        // release so holding can be told apart from a tap. While a screen is
+        // open, the screen's own key handler closes it on Y/Esc; clicks are
+        // drained here so a long-press release cannot immediately reopen or
+        // close the ring.
+        if host.mod_screen() == Some(MOD) {
+            let _ = host.consume_click(MOD, KEY_MENU);
+            with_state(|state| {
+                state.y_down_seen = false;
+                state.y_hold_start = None;
+                state.y_hold_fired = false;
+                state.y_click_pending = false;
+            });
+        } else {
+            let menu_clicked = host.consume_click(MOD, KEY_MENU);
+            let menu_down = host.playing() && host.is_down(MOD, KEY_MENU);
+            let mut open_ring = false;
+            let mut toggle_picker = false;
+            with_state(|state| {
+                if menu_down {
+                    if !state.y_down_seen {
+                        state.y_down_seen = true;
+                        state.y_hold_start = Some(now);
+                        state.y_hold_fired = false;
+                        state.y_click_pending = false;
+                    }
+                    if menu_clicked {
+                        state.y_click_pending = true;
+                    }
+                    if !state.y_hold_fired {
+                        let start = *state.y_hold_start.get_or_insert(now);
+                        if now.saturating_sub(start) >= LONG_PRESS_MS {
+                            state.y_hold_fired = true;
+                            state.y_click_pending = false;
+                            state.quick_menu = true;
+                            state.action_page = 0;
+                            state.part_page = 0;
+                            open_ring = true;
+                        }
+                    }
+                } else if state.y_down_seen {
+                    if menu_clicked {
+                        state.y_click_pending = true;
+                    }
+                    if !state.y_hold_fired && state.y_click_pending {
+                        toggle_picker = true;
+                    }
+                    state.y_down_seen = false;
+                    state.y_hold_start = None;
+                    state.y_hold_fired = false;
+                    state.y_click_pending = false;
+                } else if menu_clicked {
+                    toggle_picker = true;
+                }
+            });
+            if open_ring {
+                let _ = host.mod_screen_open(MOD);
+            } else if toggle_picker {
                 with_state(|state| state.quick_menu = false);
                 let _ = host.mod_screen_open(MOD);
             }
-        }
-        // Hold Z for 450 ms to open the compact action / parts / interaction
-        // menu. Short presses do nothing; repeated triggers need a new hold.
-        let _ = host.consume_click(MOD, KEY_ACTION);
-        let action_down = host.playing() && host.is_down(MOD, KEY_ACTION);
-        if action_down {
-            let fire = with_state(|state| {
-                let start = *state.z_hold_start.get_or_insert(now);
-                if !state.z_hold_fired && now.saturating_sub(start) >= LONG_PRESS_MS {
-                    state.z_hold_fired = true;
-                    state.quick_menu = true;
-                    state.quick_tab = 0;
-                    state.action_page = 0;
-                    state.part_page = 0;
-                    true
-                } else {
-                    false
-                }
-            });
-            if fire {
-                let _ = host.mod_screen_open(MOD);
-            }
-        } else {
-            with_state(|state| {
-                state.z_hold_start = None;
-                state.z_hold_fired = false;
-            });
         }
         // First tick: initial selection scan, still cheap. Pop one queued model
         // under the lock, then run the heavy decode with the lock released: an
@@ -2619,7 +2579,7 @@ impl Hooks for Ysm {
             state.selected.is_none(),
         );
 
-        // Top toolbar: categories, import, actions, settings, debug.
+        // Top toolbar: categories, import, actions, parts, settings, debug.
         flat_button(
             draw,
             areas.star_category,
@@ -2641,6 +2601,13 @@ impl Hooks for Ysm {
             "动作",
             inside(areas.actions, mouse),
             state.tab == 2,
+        );
+        flat_button(
+            draw,
+            areas.parts,
+            "部件",
+            inside(areas.parts, mouse),
+            state.tab == 4,
         );
         flat_button(
             draw,
@@ -2768,6 +2735,16 @@ impl Hooks for Ysm {
                 let pages = page_count(animation_entries(selected).len(), 7);
                 let page = state.action_page.min(pages - 1);
                 draw_pager(draw, &at, page, pages, mouse, areas.prev, areas.next);
+            } else if state.tab == 4 {
+                let parts = state
+                    .selected
+                    .as_deref()
+                    .and_then(|id| state.models.iter().find(|model| model.id == id))
+                    .map(|entry| entry.parts.len())
+                    .unwrap_or(0);
+                let pages = page_count(parts, 6);
+                let page = state.part_page.min(pages - 1);
+                draw_pager(draw, &at, page, pages, mouse, areas.prev, areas.next);
             }
         }
         if let Some(status) = state.import_status.as_deref() {
@@ -2779,9 +2756,33 @@ impl Hooks for Ysm {
             );
         } else if state.tab == 2 {
             draw.text(
-                "长按 Z 打开快捷菜单（动作 / 部件 / 交互）",
+                "长按 Y 打开动画圆环菜单",
                 [at.x + 170.0 * UI_SCALE, at.y + 298.0 * UI_SCALE],
                 DEBUG_GRAY,
+                false,
+            );
+        } else if state.tab == 4 {
+            let selected_entry = state
+                .selected
+                .as_deref()
+                .and_then(|id| state.models.iter().find(|model| model.id == id));
+            let parts = selected_entry.map(|entry| entry.parts.as_slice()).unwrap_or(&[]);
+            let status = if parts.is_empty() {
+                "当前模型没有额外模型".to_owned()
+            } else {
+                let enabled = selected_entry
+                    .map(|entry| enabled_parts(state, &entry.id))
+                    .unwrap_or(&[]);
+                let enabled_count = parts
+                    .iter()
+                    .filter(|part| enabled.iter().any(|key| key == &part.key))
+                    .count();
+                format!("已开启 {enabled_count}/{} 个部件（默认仅人物）", parts.len())
+            };
+            draw.text(
+                &status,
+                [at.x + 170.0 * UI_SCALE, at.y + 298.0 * UI_SCALE],
+                GRAY,
                 false,
             );
         }
@@ -2801,12 +2802,16 @@ impl Hooks for Ysm {
         let at = layout(screen_rect[2], screen_rect[3]);
         let quick = with_state(|state| state.quick_menu);
         if quick {
-            if !inside(at.panel(), mouse) {
-                return Flow::Continue;
-            }
             if button == 0 {
                 with_state(|state| {
-                    quick_menu_click(state, host, &at, mouse);
+                    quick_menu_click(
+                        state,
+                        host,
+                        &at,
+                        screen_rect[2],
+                        screen_rect[3],
+                        mouse,
+                    );
                 });
             }
             return Flow::Cancel;
@@ -2845,6 +2850,10 @@ impl Hooks for Ysm {
                 state.tab = 2;
                 return true;
             }
+            if inside(areas.parts, mouse) {
+                state.tab = 4;
+                return true;
+            }
             if inside(areas.settings, mouse) {
                 state.tab = 1;
                 return true;
@@ -2873,9 +2882,9 @@ impl Hooks for Ysm {
             if state.tab != 0 {
                 match state.tab {
                     1 => {
-                        for (index, (key, _)) in SETTING_KEYS.iter().enumerate() {
+                        for (index, (key, _, default)) in SETTING_KEYS.iter().enumerate() {
                             if inside(row_rect(&at, index), mouse) {
-                                let current = pref_bool(state, host, key, true);
+                                let current = pref_bool(state, host, key, *default);
                                 state.settings.insert((*key).to_owned(), !current);
                                 if *key == "strict_signature" {
                                     signature::set_strict(!current);
@@ -2914,6 +2923,58 @@ impl Hooks for Ysm {
                                 state.preview_last = 0;
                                 state.dirty = true;
                                 break;
+                            }
+                        }
+                    }
+                    4 => {
+                        let selected = state
+                            .selected
+                            .clone()
+                            .and_then(|id| state.models.iter().position(|m| m.id == id));
+                        let Some(model_index) = selected else {
+                            return true;
+                        };
+                        let model_id = state.models[model_index].id.clone();
+                        let part_count = state.models[model_index].parts.len();
+                        let pages = page_count(part_count, 6);
+                        let page = state.part_page.min(pages - 1);
+                        if inside(areas.prev, mouse) {
+                            if page > 0 {
+                                state.part_page = page - 1;
+                            }
+                        } else if inside(areas.next, mouse) {
+                            if page + 1 < pages {
+                                state.part_page = page + 1;
+                            }
+                        } else {
+                            let mut toggled = false;
+                            for slot in 0..6 {
+                                if !inside(row_rect(&at, slot), mouse) {
+                                    continue;
+                                }
+                                let index = page * 6 + slot;
+                                if let Some(part) = state.models[model_index].parts.get(index) {
+                                    let key = part.key.clone();
+                                    toggle_part(state, &model_id, &key);
+                                }
+                                toggled = true;
+                                break;
+                            }
+                            if !toggled {
+                                let row = row_rect(&at, 6);
+                                let half = (row[2] - 4.0) / 2.0;
+                                let only_character = [row[0], row[1], half, row[3]];
+                                let all_parts = [row[0] + half + 4.0, row[1], half, row[3]];
+                                if inside(only_character, mouse) {
+                                    set_model_parts(state, &model_id, Vec::new());
+                                } else if inside(all_parts, mouse) {
+                                    let keys = state.models[model_index]
+                                        .parts
+                                        .iter()
+                                        .map(|part| part.key.clone())
+                                        .collect();
+                                    set_model_parts(state, &model_id, keys);
+                                }
                             }
                         }
                     }
@@ -3073,6 +3134,20 @@ impl Hooks for Ysm {
                         state.action_page -= 1;
                     } else if event.scroll[1] < 0.0 && state.action_page + 1 < pages {
                         state.action_page += 1;
+                    }
+                }
+                4 => {
+                    let parts = state
+                        .selected
+                        .as_deref()
+                        .and_then(|id| state.models.iter().find(|model| model.id == id))
+                        .map(|entry| entry.parts.len())
+                        .unwrap_or(0);
+                    let pages = page_count(parts, 6);
+                    if event.scroll[1] > 0.0 && state.part_page > 0 {
+                        state.part_page -= 1;
+                    } else if event.scroll[1] < 0.0 && state.part_page + 1 < pages {
+                        state.part_page += 1;
                     }
                 }
                 _ => {}
