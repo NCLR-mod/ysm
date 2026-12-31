@@ -45,6 +45,10 @@ impl<'a> Reader<'a> {
         let mut shift = 0u32;
         loop {
             let byte = self.byte()?;
+            // The tenth LEB128 byte may only carry one payload bit.
+            if shift == 63 && byte & 0x7e != 0 {
+                return Err(format!("V3 varint overflows at byte {}", self.pos));
+            }
             value |= u64::from(byte & 0x7F) << shift;
             shift += 7;
             if byte & 0x80 == 0 {
@@ -57,7 +61,18 @@ impl<'a> Reader<'a> {
     }
 
     fn u32(&mut self) -> Result<u32, String> {
-        Ok(self.varint()? as u32)
+        u32::try_from(self.varint()?).map_err(|_| format!("V3 u32 overflows at byte {}", self.pos))
+    }
+
+    /// Each counted record consumes at least one byte. Reject impossible
+    /// counts before reserving memory, and avoid eager huge allocations even
+    /// for a large but otherwise plausible input.
+    fn count(&mut self) -> Result<u32, String> {
+        let count = self.u32()?;
+        if count as usize > self.data.len().saturating_sub(self.pos) {
+            return Err(format!("V3 record count {count} exceeds remaining bytes at {}", self.pos));
+        }
+        Ok(count)
     }
 
     fn f32(&mut self) -> Result<f32, String> {
@@ -152,8 +167,8 @@ struct RawFrame {
 
 /// Reads one bone channel (`parseChannel`): `0` means the channel is absent.
 fn parse_channel(reader: &mut Reader<'_>) -> Result<Vec<RawFrame>, String> {
-    let count = reader.u32()?;
-    let mut frames = Vec::with_capacity(count as usize);
+    let count = reader.count()?;
+    let mut frames = Vec::with_capacity((count as usize).min(4096));
     for _ in 0..count {
         let time = f64::from(reader.f32()?) / 20.0;
         let lerp_mode = reader.u32()?;
@@ -291,11 +306,11 @@ fn parse_animations(reader: &mut Reader<'_>, format: u32) -> Result<AnimFile, St
                 reader.u32()?; // override_previous_animation
             }
         }
-        let bone_count = reader.u32()?;
+        let bone_count = reader.count()?;
         if bone_count > 50_000 {
             return Err(format!("V3 animation {name} has an implausible bone count {bone_count}"));
         }
-        let mut bones = Vec::with_capacity(bone_count as usize);
+        let mut bones = Vec::with_capacity((bone_count as usize).min(4096));
         for _ in 0..bone_count {
             let bone = reader.string()?;
             let rotation = parse_channel(reader)?;
@@ -359,9 +374,9 @@ fn skip_controllers(reader: &mut Reader<'_>, format: u32) -> Result<(), String> 
 }
 
 /// Reads one embedded image (`ParseSpecialImage`).
-fn parse_special_image(reader: &mut Reader<'_>) -> Result<Vec<u8>, String> {
+fn parse_special_image<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], String> {
     reader.string()?; // hash
-    Ok(reader.bytes()?.to_vec())
+    reader.bytes()
 }
 
 /// Model metadata used by the selection screen and the geometry description.
@@ -398,8 +413,8 @@ fn parse_models(reader: &mut Reader<'_>, format: u32) -> Result<ParsedGeometry, 
         rotation: [f32; 3],
         quads: Vec<Quad>,
     }
-    let bone_count = reader.u32()?;
-    let mut raw_bones: Vec<RawBone> = Vec::with_capacity(bone_count as usize);
+    let bone_count = reader.count()?;
+    let mut raw_bones: Vec<RawBone> = Vec::with_capacity((bone_count as usize).min(4096));
     for _ in 0..bone_count {
         let parent = reader.string()?;
         let cube_count = reader.u32()?;
@@ -490,8 +505,8 @@ fn parse_models(reader: &mut Reader<'_>, format: u32) -> Result<ParsedGeometry, 
         for _ in 0..extra {
             reader.string()?;
         }
-        let authors = reader.u32()?;
-        let mut author_names = Vec::with_capacity(authors as usize);
+        let authors = reader.count()?;
+        let mut author_names = Vec::with_capacity((authors as usize).min(4096));
         for _ in 0..authors {
             author_names.push(reader.string()?);
         }
@@ -958,11 +973,11 @@ fn parse_sub_entity(reader: &mut Reader<'_>, format: u32) -> Result<SubEntity, S
             reader.u32()?;
         }
     }
-    if !basic.is_empty() && usable_basic_image(image_format, &basic, width, height) {
+    if !basic.is_empty() && usable_basic_image(image_format, basic, width, height) {
         let (png, rgba) = if image_format == 0 {
-            (Vec::new(), Some(basic))
+            (Vec::new(), Some(basic.to_vec()))
         } else {
-            (basic, None)
+            (basic.to_vec(), None)
         };
         textures.push(Texture {
             name: String::new(), // filled in by the caller per sub-model name
@@ -977,8 +992,8 @@ fn parse_sub_entity(reader: &mut Reader<'_>, format: u32) -> Result<SubEntity, S
     let names = match header_name {
         Some(name) => vec![name],
         None => {
-            let count = reader.u32()?;
-            let mut names = Vec::with_capacity(count as usize);
+            let count = reader.count()?;
+            let mut names = Vec::with_capacity((count as usize).min(4096));
             for _ in 0..count {
                 let mut name = reader.string()?;
                 if let Some(at) = name.find(':') {
@@ -1002,7 +1017,8 @@ fn parse_sub_entity(reader: &mut Reader<'_>, format: u32) -> Result<SubEntity, S
 /// are encoded images; format 0 is raw RGBA whose size must match the header.
 fn usable_basic_image(image_format: u32, basic: &[u8], width: u32, height: u32) -> bool {
     match image_format {
-        0 => basic.len() == width as usize * height as usize * 4,
+        0 => width > 0 && height > 0 && width <= 2048 && height <= 2048
+            && basic.len() == width as usize * height as usize * 4,
         2 | 4 => true,
         _ => false,
     }
@@ -1064,12 +1080,12 @@ fn parse_controllers_body(
     for _ in 0..count {
         let controller_name = reader.string()?;
         let mut initial_state = reader.string()?;
-        let states = reader.u32()?;
-        let mut list = Vec::with_capacity(states as usize);
+        let states = reader.count()?;
+        let mut list = Vec::with_capacity((states as usize).min(4096));
         for _ in 0..states {
             let state_name = reader.string()?;
-            let animations = reader.u32()?;
-            let mut names = Vec::with_capacity(animations as usize);
+            let animations = reader.count()?;
+            let mut names = Vec::with_capacity((animations as usize).min(4096));
             for _ in 0..animations {
                 let name = reader.string()?;
                 let condition = reader.string()?;
@@ -1084,20 +1100,20 @@ fn parse_controllers_body(
                     ));
                 }
             }
-            let transitions = reader.u32()?;
-            let mut edges = Vec::with_capacity(transitions as usize);
+            let transitions = reader.count()?;
+            let mut edges = Vec::with_capacity((transitions as usize).min(4096));
             for _ in 0..transitions {
                 let to = reader.string()?;
                 let condition = reader.string()?;
                 edges.push(Transition::build(to, condition));
             }
-            let on_entry_count = reader.u32()?;
-            let mut on_entry = Vec::with_capacity(on_entry_count as usize);
+            let on_entry_count = reader.count()?;
+            let mut on_entry = Vec::with_capacity((on_entry_count as usize).min(4096));
             for _ in 0..on_entry_count {
                 on_entry.push(reader.string()?);
             }
-            let on_exit_count = reader.u32()?;
-            let mut on_exit = Vec::with_capacity(on_exit_count as usize);
+            let on_exit_count = reader.count()?;
+            let mut on_exit = Vec::with_capacity((on_exit_count as usize).min(4096));
             for _ in 0..on_exit_count {
                 on_exit.push(reader.string()?);
             }
@@ -1464,3 +1480,35 @@ fn merge_meta(mut base: Meta, newer: Meta) -> Meta {
     base
 }
 
+
+#[cfg(test)]
+mod bounded_reader_tests {
+    use super::{Reader, usable_basic_image};
+
+    #[test]
+    fn rejects_impossible_record_counts_before_reserving() {
+        let mut reader = Reader::new(&[0xff, 0xff, 0xff, 0xff, 0x0f]);
+        assert!(reader.count().is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_u32_and_overflowing_varints() {
+        let mut reader = Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x10]);
+        assert!(reader.u32().is_err());
+        let mut reader = Reader::new(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]);
+        assert!(reader.varint().is_err());
+    }
+
+    #[test]
+    fn raw_image_dimensions_are_bounded() {
+        assert!(!usable_basic_image(0, &[], u32::MAX, u32::MAX));
+        assert!(!usable_basic_image(0, &[], 0, 0));
+        assert!(usable_basic_image(0, &[0; 4], 1, 1));
+    }
+
+    #[test]
+    fn accepts_plausible_count() {
+        let mut reader = Reader::new(&[2, 0, 0]);
+        assert_eq!(reader.count().unwrap(), 2);
+    }
+}

@@ -562,18 +562,14 @@ pub fn choose<'a>(
         }
     }
 
-    let starts: Vec<(String, f64)> = ordered
-        .iter()
-        .map(|animation| {
-            let start = memory
-                .layers
-                .iter()
-                .find(|(name, _)| name == &animation.name)
-                .map_or(pose.age, |(_, start)| *start);
-            (animation.name.clone(), start)
-        })
-        .collect();
-    memory.layers = starts;
+    // Keep existing layer storage across frames; only newly activated layers
+    // allocate their animation names. Ordering remains in `ordered` below.
+    memory.layers.retain(|(name, _)| ordered.iter().any(|a| &a.name == name));
+    for animation in &ordered {
+        if !memory.layers.iter().any(|(name, _)| name == &animation.name) {
+            memory.layers.push((animation.name.clone(), pose.age));
+        }
+    }
     if let Some(first) = main.first() {
         if memory.name != first.name {
             memory.name = first.name.clone();
@@ -669,8 +665,13 @@ fn collect_cues(
 pub fn frame_cues(memory: &mut AnimMemory, layers: &[ActiveLayer<'_>]) -> Vec<Cue> {
     memory.cue_ticks.retain(|name, _| layers.iter().any(|layer| layer.animation.name == *name));
     let mut out = Vec::new();
-    for layer in layers {
+    for (index, layer) in layers.iter().enumerate() {
         let animation = layer.animation;
+        // The override layer can also be active in the base controller.
+        // Its latest layer wins; using both would alternate clocks and replay cues.
+        if layers[index + 1..].iter().any(|later| later.animation.name == animation.name) {
+            continue;
+        }
         if animation.sound_effects.is_empty() && animation.particle_effects.is_empty() {
             continue;
         }
@@ -1173,6 +1174,7 @@ mod cue_tests {
         assert!(frame_cues(&mut memory, &[layer(8.0)]).is_empty());
         assert_eq!(frame_cues(&mut memory, &[layer(1.0)]).len(), 2);
         assert!(frame_cues(&mut memory, &[layer(1.0)]).is_empty());
+        assert!(frame_cues(&mut memory, &[layer(8.0), layer(1.0)]).is_empty());
         frame_cues(&mut memory, &[]);
         assert_eq!(frame_cues(&mut memory, &[layer(0.0)]).len(), 1);
     }

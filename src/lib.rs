@@ -1324,6 +1324,8 @@ fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
         )
     };
     if width > MAX_TEXTURE_SIDE || height > MAX_TEXTURE_SIDE {
+        // Bad texture metadata must not generate a warning every client tick.
+        state.texture_retry = Some((model_id.clone(), texture_index, now.saturating_add(2000)));
         log::warn!(
             "ysm: texture {name} of {model_id} is {width}x{height}, over the {MAX_TEXTURE_SIDE} cap"
         );
@@ -1344,7 +1346,6 @@ fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
         return;
     }
     let sprite = model::sprite_id(&model_id, &name);
-    let mirror_id = format!("{sprite}_m");
     // Feed the decoded buffer to the host without cloning all 16 MiB first.
     let upload = {
         let entry = &state.models[index];
