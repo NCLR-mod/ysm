@@ -122,6 +122,10 @@ pub struct AnimMemory {
     pub controllers: Vec<controller::Runtime>,
     pub physics: PhysicsBank,
     pub last_tick: f64,
+    /// Last world render used to evict state for players who are no longer visible.
+    pub last_used_millis: u64,
+    /// Last emitted local cue tick for each currently playing animation.
+    cue_ticks: HashMap<String, f64>,
     /// Rising-edge latch for `v.swing_sword` (one attack = one controller trigger).
     pub swing_active: bool,
 }
@@ -626,8 +630,13 @@ pub fn choose_with_override<'a>(
 }
 
 fn bone_matrix(bone: &Bone, rot: [f32; 3], pos: [f32; 3], scale: [f32; 3]) -> Affine {
-    let pivot = bone.pivot;
     let mut m = Affine::translate(-pos[0] / 16.0, pos[1] / 16.0, pos[2] / 16.0);
+    // Most helper/attachment bones have no rotation or scale. Pivot
+    // translations cancel exactly in that case; avoid all matrix products.
+    if rot == [0.0; 3] && scale == [1.0; 3] {
+        return m;
+    }
+    let pivot = bone.pivot;
     m = m.mul(&Affine::translate(pivot[0], pivot[1], pivot[2]));
     m = m.mul(&Affine::rotate_z(rot[2]));
     m = m.mul(&Affine::rotate_y(rot[1]));
@@ -648,10 +657,52 @@ fn collect_cues(
         return;
     }
     for (at, effect) in cues {
-        if *at >= previous && *at <= tick {
+        if *at > previous && *at <= tick {
             out.push((kind.to_owned(), effect.clone()));
         }
     }
+}
+
+/// Consume animation cues once in the world render, independent of how many
+/// render passes sample the pose. The lower boundary is exclusive, so a held
+/// frame does not replay an event. A loop wrap includes the new time-zero cue.
+pub fn frame_cues(memory: &mut AnimMemory, layers: &[ActiveLayer<'_>]) -> Vec<Cue> {
+    memory.cue_ticks.retain(|name, _| layers.iter().any(|layer| layer.animation.name == *name));
+    let mut out = Vec::new();
+    for layer in layers {
+        let animation = layer.animation;
+        if animation.sound_effects.is_empty() && animation.particle_effects.is_empty() {
+            continue;
+        }
+        let previous = match memory.cue_ticks.get_mut(&animation.name) {
+            Some(last) => {
+                let previous = *last;
+                *last = layer.tick;
+                previous
+            }
+            None => {
+                memory.cue_ticks.insert(animation.name.clone(), layer.tick);
+                -1.0
+            }
+        };
+        if previous == layer.tick {
+            continue;
+        }
+        for (kind, events) in [
+            ("sound", &animation.sound_effects),
+            ("particle", &animation.particle_effects),
+        ] {
+            if layer.tick < previous {
+                if animation.looping {
+                    collect_cues(kind, events, previous, animation.length, &mut out);
+                }
+                collect_cues(kind, events, -1.0, layer.tick, &mut out);
+            } else {
+                collect_cues(kind, events, previous, layer.tick, &mut out);
+            }
+        }
+    }
+    out
 }
 
 /// Top-level bones whose name matches `names` (lowercase; substring when
@@ -874,8 +925,6 @@ pub fn bone_matrices(
     let mut positions = vec![[0.0f32; 3]; count];
     let mut scales = vec![[1.0f32; 3]; count];
     let mut has_rotation = vec![false; count];
-    let mut has_position = vec![false; count];
-    let mut has_scale = vec![false; count];
 
     // First evaluate every layer's `molang` pseudo-bone: its channels are
     // global variable assignments (v.bv, v.gv, ...) shared by every layer.
@@ -930,11 +979,9 @@ pub fn bone_matrices(
             }
             if !bone_anim.position.is_empty() {
                 positions[index] = bone_anim.position.sample(layer.tick, false, &mut vars);
-                has_position[index] = true;
             }
             if !bone_anim.scale.is_empty() {
                 scales[index] = bone_anim.scale.sample(layer.tick, false, &mut vars);
-                has_scale[index] = true;
             }
         }
     }
@@ -952,16 +999,8 @@ pub fn bone_matrices(
                 rot[2] + rotations[index][2],
             ];
         }
-        let pos = if has_position[index] {
-            positions[index]
-        } else {
-            [0.0; 3]
-        };
-        let scale = if has_scale[index] {
-            scales[index]
-        } else {
-            [1.0; 3]
-        };
+        let pos = positions[index];
+        let scale = scales[index];
         // GeckoLib collapses a bone only when all three scale axes are zero;
         // single-axis flattening still renders as a flat sheet.
         let collapsed = scale.iter().all(|component| component.abs() < 1.0e-4);
@@ -1016,13 +1055,7 @@ pub fn draw_world(
             continue;
         }
         for cube in &bone.cubes {
-            let pivot = cube.pivot;
-            let cube_matrix = Affine::translate(pivot[0], pivot[1], pivot[2])
-                .mul(&Affine::rotate_z(cube.rotation[2]))
-                .mul(&Affine::rotate_y(cube.rotation[1]))
-                .mul(&Affine::rotate_x(cube.rotation[0]))
-                .mul(&Affine::translate(-pivot[0], -pivot[1], -pivot[2]));
-            let matrix = world[index].mul(&cube_matrix);
+            let matrix = world[index].mul(&cube.matrix());
             for quad in &cube.quads {
                 let corners = quad
                     .corners
@@ -1045,8 +1078,7 @@ pub fn draw_world(
     }
 }
 
-/// Draws the model (or a subtree of it) with the chosen sprites and returns
-/// animation cues.
+/// Draws the model (or a subtree of it). Cues are sampled separately by frame_cues.
 pub fn draw_bones(
     model: &Model,
     layers: &[ActiveLayer],
@@ -1056,7 +1088,7 @@ pub fn draw_bones(
     physics: &mut PhysicsBank,
     draw: &mut dyn BlockEntityDrawContext,
     subtree: Option<&[usize]>,
-) -> Vec<Cue> {
+) {
     draw_bones_impl(model, layers, pose, sprite, mirror_sprite, physics, draw, subtree, None)
 }
 
@@ -1070,7 +1102,7 @@ pub fn draw_bones_hiding(
     physics: &mut PhysicsBank,
     draw: &mut dyn BlockEntityDrawContext,
     hidden: &[usize],
-) -> Vec<Cue> {
+) {
     draw_bones_impl(model, layers, pose, sprite, mirror_sprite, physics, draw, None, Some(hidden))
 }
 
@@ -1084,32 +1116,14 @@ fn draw_bones_impl(
     draw: &mut dyn BlockEntityDrawContext,
     subtree: Option<&[usize]>,
     hidden: Option<&[usize]>,
-) -> Vec<Cue> {
-    let mut cues = Vec::new();
-    for layer in layers {
-        collect_cues(
-            "sound",
-            &layer.animation.sound_effects,
-            0.0,
-            layer.tick,
-            &mut cues,
-        );
-        collect_cues(
-            "particle",
-            &layer.animation.particle_effects,
-            0.0,
-            layer.tick,
-            &mut cues,
-        );
-    }
+) {
     let (world, visible, _) = bone_matrices(model, layers, pose, physics);
     draw_world(model, &world, &visible, sprite, mirror_sprite, draw, subtree, hidden);
-    cues
 }
 
 /// Draws the whole model with the chosen texture sprites (normal and, for
 /// mirrored faces, the horizontally flipped copy) into `draw`'s entity frame,
-/// and returns animation cues.
+/// without replaying animation cues.
 pub fn draw(
     model: &Model,
     layers: &[ActiveLayer],
@@ -1118,7 +1132,7 @@ pub fn draw(
     mirror_sprite: Option<&str>,
     physics: &mut PhysicsBank,
     draw: &mut dyn BlockEntityDrawContext,
-) -> Vec<Cue> {
+) {
     draw_bones(model, layers, pose, sprite, mirror_sprite, physics, draw, None)
 }
 
@@ -1132,4 +1146,34 @@ pub fn eval_condition(expr: &str, pose: &PoseInput, tick: f64) -> bool {
         .replace("v.", "variable.")
         .replace("c.", "ctrl.");
     molang::parse_cached(&normalized).is_ok_and(|p| p.eval(&mut vars) != 0.0)
+}
+
+
+#[cfg(test)]
+mod cue_tests {
+    use super::*;
+
+    #[test]
+    fn cues_fire_once_and_restart_at_loop_boundary() {
+        let animation = Animation {
+            name: "test".into(),
+            sound_effects: vec![(0.0, "start".into()), (5.0, "step".into()), (9.0, "end".into())],
+            particle_effects: vec![],
+            timeline: vec![],
+            length: 10.0,
+            looping: true,
+            hold: false,
+            bones: vec![],
+        };
+        let mut memory = AnimMemory::default();
+        let layer = |tick| ActiveLayer { animation: &animation, tick };
+        assert_eq!(frame_cues(&mut memory, &[layer(0.0)]).len(), 1);
+        assert!(frame_cues(&mut memory, &[layer(0.0)]).is_empty());
+        assert_eq!(frame_cues(&mut memory, &[layer(5.0)]).len(), 1);
+        assert!(frame_cues(&mut memory, &[layer(8.0)]).is_empty());
+        assert_eq!(frame_cues(&mut memory, &[layer(1.0)]).len(), 2);
+        assert!(frame_cues(&mut memory, &[layer(1.0)]).is_empty());
+        frame_cues(&mut memory, &[]);
+        assert_eq!(frame_cues(&mut memory, &[layer(0.0)]).len(), 1);
+    }
 }
