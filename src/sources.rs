@@ -179,6 +179,7 @@ pub(crate) fn read(host: &dyn ClientHost, key: &str) -> Result<Vec<u8>, String> 
     match root {
         Root::Local => {
             let path = ConfigPath::new(rel).map_err(|e| e.to_string())?;
+            if host.data_files().stat(&path).ok().flatten().is_some_and(|s|s.len>(64<<20)) {return Err("model file exceeds 64 MiB".into());}
             host.data_files().read(&path).map_err(|e| e.to_string())
         }
         #[cfg(feature = "global-dir")]
@@ -243,9 +244,11 @@ fn extract_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         if name.contains("..") || name.starts_with('/') {
             continue;
         }
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut entry, &mut buf).map_err(|e| e.to_string())?;
-        if out.iter().map(|(_, b)| b.len()).sum::<usize>() + buf.len() > MAX_BYTES {
+        let remaining=MAX_BYTES-out.iter().map(|(_,b)|b.len()).sum::<usize>();
+        if entry.size()>remaining as u64 {return Err("archive exceeds 64 MiB".into());}
+        let mut buf=Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut entry,(remaining+1) as u64),&mut buf).map_err(|e|e.to_string())?;
+        if buf.len()>remaining {
             return Err("archive exceeds 64 MiB".into());
         }
         out.push((name, buf));
@@ -273,13 +276,12 @@ fn extract_7z(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             if name.contains("..") || name.starts_with('/') {
                 return Ok(true);
             }
-            let mut buf = Vec::new();
-            std::io::copy(reader, &mut buf).map_err(crate::sevenz::Error::io)?;
-            if out.len() < MAX_FILES
-                && out.iter().map(|(_, b)| b.len()).sum::<usize>() + buf.len() <= MAX_BYTES
-            {
-                out.push((name, buf));
-            }
+            if out.len()>=MAX_FILES {return Ok(false);}
+            let remaining=MAX_BYTES-out.iter().map(|(_,b)|b.len()).sum::<usize>();
+            let mut buf=Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(reader,(remaining+1) as u64),&mut buf).map_err(crate::sevenz::Error::io)?;
+            if buf.len()>remaining {return Err(crate::sevenz::Error::other("archive exceeds 64 MiB"));}
+            out.push((name,buf));
             Ok(true)
         })
         .map_err(|e| e.to_string())?;

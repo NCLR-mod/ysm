@@ -71,6 +71,7 @@ impl RouletteData {
 }
 
 pub struct ModelEntry {
+    pub resident: bool,
     pub id: String,
     pub display: String,
     pub geo: Model,
@@ -85,6 +86,18 @@ pub struct ModelEntry {
     /// Original YSM custom roulette (`extra_animation` / classifications /
     /// config buttons) parsed from the manifest.
     pub roulette: RouletteData,
+}
+
+impl ModelEntry {
+    pub fn placeholder(id:String, display:String)->Self {
+        Self {resident:false,id,display:display.clone(),geo:Model{
+            tex_w:16.,tex_h:16.,width_scale:1.,height_scale:1.,name:display,
+            tips:String::new(),authors:String::new(),bones:Vec::new(),roots:Vec::new(),
+            uses_mirror:false,bone_lookup:std::sync::OnceLock::new(),
+        },parts:Vec::new(),anims:AnimFile::default(),textures:Vec::new(),
+        controllers:crate::controller::ControllerFile::default(),
+        physics:crate::physics::PhysicsBank::default(),roulette:RouletteData::default()}
+    }
 }
 
 fn parse_extra_entries(value: &serde_json::Value) -> Vec<RouletteEntry> {
@@ -335,17 +348,26 @@ fn default_texture_from_files(files: &[(String, Vec<u8>)]) -> Option<String> {
     None
 }
 
+fn check_dimensions(w:u32,h:u32)->Result<(),String>{
+    if w==0 || h==0 || w>2048 || h>2048 {Err(format!("texture dimensions {w}x{h} exceed 2048 limit"))} else {Ok(())}
+}
+
 /// Decodes a PNG to RGBA8 pixels, row by row from the top left.
 pub fn decode_png(png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(|e| format!("png: {e}"))?;
+    check_dimensions(reader.info().width,reader.info().height)?;
     let size = reader
         .output_buffer_size()
         .ok_or("png output is too large")?;
     let mut buf = vec![0u8; size];
     let info = reader.next_frame(&mut buf).map_err(|e| format!("png: {e}"))?;
     let (width, height) = (info.width, info.height);
+    if info.color_type==png::ColorType::Rgba {
+        buf.truncate(info.buffer_size());
+        return Ok((width,height,buf));
+    }
     let data = &buf[..info.buffer_size()];
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     match info.color_type {
@@ -391,6 +413,9 @@ impl Texture {
     pub fn ensure_decoded(&mut self) -> Result<bool,String> {
         if self.rgba.is_some(){return Ok(true)}
         if self.decode_failed{return Ok(false)}
+        if let Some((w,h))=image_size(&self.png) {
+            if let Err(e)=check_dimensions(w,h){self.decode_failed=true;return Err(e);}
+        }
         match decode_image(&self.png) {
             Ok((w,h,rgba))=>{self.width=w;self.height=h;self.rgba=Some(rgba);Ok(true)}
             Err(e)=>{self.decode_failed=true;Err(e)}
@@ -497,6 +522,9 @@ pub fn decode_image(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     }
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
+        decoder.read_info().map_err(|e| format!("jpeg: {e}"))?;
+        let dimensions=decoder.info().ok_or("jpeg: no info")?;
+        check_dimensions(dimensions.width.into(),dimensions.height.into())?;
         let pixels = decoder.decode().map_err(|e| format!("jpeg: {e}"))?;
         let info = decoder.info().ok_or("jpeg: no info")?;
         let (width, height) = (info.width as u32, info.height as u32);
@@ -532,6 +560,7 @@ pub fn decode_image(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         let mut decoder =
             image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| format!("webp: {e}"))?;
         let (width, height) = decoder.dimensions();
+        check_dimensions(width,height)?;
         let size = decoder
             .output_buffer_size()
             .ok_or("webp output is too large")?;
@@ -599,12 +628,13 @@ pub fn load_ysm_cached(host: &dyn mod_api::ClientHost, key: &str, id: &str, data
         log::warn!("ysm decoded-cache rejected: {id}");
     }
     let container = crypto::read(data).map_err(|e| corruption_hint(data,e))?;
-    let packet = DecodedCache::encode(digest.as_bytes(), &container);
+    // Complete the cache write before parsing so the serialized copy does not
+    // overlap the geometry, controller, and texture allocations.
+    if let Some(packet) = DecodedCache::encode(digest.as_bytes(), &container) {
+        DecodedCache::put(host.data_files(), key, &packet);
+    }
     let result = load_container(id, container).map_err(|e| corruption_hint(data,e));
     if result.is_ok() {
-        if let Some(packet) = packet {
-            DecodedCache::put(host.data_files(), key, &packet);
-        }
         log::info!("ysm decoded-cache cold: {id}");
     }
     result
@@ -710,6 +740,7 @@ fn load_container(id: &str, container: crypto::Container) -> Result<ModelEntry, 
         };
         let parts = geo.build_parts();
         return Ok(ModelEntry {
+            resident: true,
             id: id.to_owned(),
             display,
             geo,
@@ -741,6 +772,7 @@ fn load_container(id: &str, container: crypto::Container) -> Result<ModelEntry, 
         };
         let parts = geo.build_parts();
         return Ok(ModelEntry {
+            resident: true,
             id: id.to_owned(),
             display,
             geo,
@@ -827,6 +859,7 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
     };
     let parts = geo.build_parts();
     Ok(ModelEntry {
+            resident: true,
         id: id.to_owned(),
         display,
         geo,
@@ -872,4 +905,10 @@ fn deferred_import_keeps_pixels_lossless_and_avoids_eager_decode(){
  assert_eq!(deferred[0].rgba.as_ref().unwrap(),&old[0]);
  assert_eq!(deferred.iter().filter(|t|t.rgba.is_some()).count(),1);
  eprintln!("12 synthetic 512x512 textures: eager={eager:?}, metadata-only={listing:?}, first selected decode={first:?}; decoded memory old={} new={}",12*512*512*4,512*512*4);
+}
+
+#[test]
+fn oversized_texture_is_rejected_before_decode() {
+    assert!(check_dimensions(2049,1).is_err());
+    assert!(check_dimensions(2048,2048).is_ok());
 }

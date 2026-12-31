@@ -7,9 +7,6 @@
 //! "Import .ysm" button that asks the launcher for its native file picker
 //! (`ClientHost::pick_data_files`).
 mod anim;
-mod default_animation;
-mod default_animation_data;
-mod retained;
 mod avif;
 mod controller;
 mod events;
@@ -124,6 +121,7 @@ struct State {
     /// File name -> modified millis last seen.
     seen: HashMap<String, u64>,
     pending: VecDeque<String>,
+    card_failures: std::collections::HashSet<String>,
     work_tick: u64,
     selected: Option<String>,
     texture_index: usize,
@@ -239,6 +237,9 @@ impl ysm_commands::CommandState for State {
     fn mark_reload(&mut self) {
         self.seen.clear();
         self.pending.clear();
+        self.card_failures.clear();
+        self.models.clear();
+        self.card_cache.clear();
         self.loaded = false;
     }
     fn reset_physics(&mut self) {
@@ -262,6 +263,7 @@ impl Default for State {
             models: Vec::new(),
             seen: HashMap::new(),
             pending: VecDeque::new(),
+            card_failures: std::collections::HashSet::new(),
             work_tick: 0,
             selected: None,
             texture_index: 0,
@@ -750,6 +752,9 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
             };
             let entry = &state.models[*model_index];
             if entry.textures.is_empty() {
+                if state.card_cache.iter().any(|c|c.model==entry.id && c.texture==0) {
+                    out.push((slot,entry.id.clone(),0));
+                }
                 continue;
             }
             let texture = if state.selected.as_deref() == Some(entry.id.as_str()) {
@@ -922,43 +927,26 @@ fn ensure_card_previews(host: &mut dyn ClientHost) {
         }
     });
     if let Some((slot, model, texture, pixels)) = completed {
-        let id = card_preview_id(slot);
-        if let Ok(identifier) = Identifier::parse(&id) {
-            let _ = host.free_dynamic_texture(&identifier);
-            match host.create_dynamic_texture(&identifier, CARD_PREVIEW_W, CARD_PREVIEW_H, &pixels) {
-                Ok(()) => {
-                    with_state(|state| {
-                        state.card_previews[slot] = Some(CardPreview {
-                            model: model.clone(),
-                            texture,
-                            width: CARD_PREVIEW_W,
-                            height: CARD_PREVIEW_H,
-                        });
-                        if let Some(existing) = state
-                            .card_cache
-                            .iter_mut()
-                            .find(|cache| cache.model == model && cache.texture == texture)
-                        {
-                            existing.pixels = pixels;
-                        } else {
-                            if state.card_cache.len() >= CARD_CACHE_MAX {
-                                state.card_cache.remove(0);
-                            }
-                            state.card_cache.push(CardThumbCache {
-                                model,
-                                texture,
-                                pixels,
-                            });
-                        }
-                    });
-                }
-                Err(error) => log::warn!("ysm: card preview upload failed: {error}"),
+        let id=card_preview_id(slot);
+        let uploaded=if let Ok(identifier)=Identifier::parse(&id) {
+            let _=host.free_dynamic_texture(&identifier);
+            host.create_dynamic_texture(&identifier,CARD_PREVIEW_W,CARD_PREVIEW_H,&pixels).is_ok()
+        } else {false};
+        with_state(|state| {
+            if uploaded {
+                state.card_previews[slot]=Some(CardPreview{model:model.clone(),texture,width:CARD_PREVIEW_W,height:CARD_PREVIEW_H});
             }
-        }
+            if let Some(existing)=state.card_cache.iter_mut().find(|c|c.model==model && c.texture==texture) {
+                existing.pixels=pixels;
+            } else {
+                if state.card_cache.len()>=CARD_CACHE_MAX {state.card_cache.remove(0);}
+                state.card_cache.push(CardThumbCache{model,texture,pixels});
+            }
+        });
     }
 }
 
-const DECODED_TEXTURE_CACHE_BYTES:usize=48<<20;
+const DECODED_TEXTURE_CACHE_BYTES:usize=16<<20;
 fn trim_decoded_textures(state:&mut State){
  let mut total=state.models.iter().flat_map(|m|&m.textures).filter(|t|!t.png.is_empty()).filter_map(|t|t.rgba.as_ref()).map(Vec::len).sum::<usize>();
  if total<=DECODED_TEXTURE_CACHE_BYTES{return}
@@ -1044,28 +1032,96 @@ pub(crate) fn hidden_part_roots(state: &State, entry: &model::ModelEntry) -> Vec
     roots
 }
 
-/// Selected models are prioritized. Spread cataloguing across idle gameplay
-/// and full picker ticks; never queue it during movement or the quick wheel.
-fn pop_import(pending: &mut std::collections::VecDeque<String>, selected: Option<&str>, full_catalog: bool, idle: bool, tick: u64) -> Option<String> {
+/// Only the selected model and a visible card may request a full import.
+fn pop_import(pending: &mut std::collections::VecDeque<String>, selected: Option<&str>, card: Option<&str>, tick: u64) -> Option<String> {
     if tick % 5 != 0 { return None; }
     if let Some(index) = pending.iter().position(|name| Some(sources::model_id_of(name).as_str()) == selected) {
         return pending.remove(index);
     }
-    if (full_catalog && tick % 10 == 0) || (idle && tick % 20 == 0) {
-        pending.pop_front()
-    } else { None }
+    if tick % 10 == 0 {
+        if let Some(index) = pending.iter().position(|name| Some(sources::model_id_of(name).as_str()) == card) {
+            return pending.remove(index);
+        }
+    }
+    None
+}
+
+fn visible_cards(state: &State, full_catalog: bool) -> Vec<String> {
+    if !full_catalog || state.tab != 0 { return Vec::new(); }
+    let listed = filtered(state);
+    let first = state.page.min(max_page(listed.len())) * CARDS_VISIBLE;
+    listed.iter().skip(first).take(CARDS_VISIBLE).map(|i|state.models[*i].id.clone()).collect()
+}
+
+/// Keep only the equipped model and one in-flight visible thumbnail.
+fn prune_residents(state: &mut State, visible: &[String]) -> Option<String> {
+    let selected = state.selected.as_deref();
+    let mut card = None;
+    for entry in &mut state.models {
+        if !entry.resident || selected == Some(entry.id.as_str()) { continue; }
+        let has_thumb = state.card_cache.iter().any(|c|c.model==entry.id && c.texture==0);
+        if card.is_none() && visible.contains(&entry.id) && !has_thumb && entry.textures.first().is_some_and(|t|t.can_decode()) {
+            card = Some(entry.id.clone());
+            continue;
+        }
+        let id=entry.id.clone();
+        if !entry.textures.first().is_some_and(|t|t.can_decode()) {state.card_failures.insert(id.clone());}
+        let display=entry.display.clone();
+        *entry=model::ModelEntry::placeholder(id.clone(),display);
+        if state.card_job.as_ref().is_some_and(|j|j.model==id) {state.card_job=None;}
+        if let Some(key)=state.seen.keys().find(|k|sources::model_id_of(k)==id) {
+            if !state.pending.contains(key) {state.pending.push_back(key.clone());}
+        }
+    }
+    if card.is_some() {return None;}
+    visible.iter().find(|id| selected!=Some(id.as_str())
+        && !state.card_failures.contains(*id)
+        && !state.card_cache.iter().any(|c|c.model==**id && c.texture==0)
+        && state.pending.iter().any(|k|sources::model_id_of(k)==**id)).cloned()
 }
 
 #[test]
-fn import_queue_prioritises_selection_and_spreads_catalog_work() {
+fn import_queue_only_selects_visible_or_selected() {
     let mut q = std::collections::VecDeque::from(["local/a.ysm".to_owned(), "local/b.ysm".to_owned(), "local/c.ysm".to_owned()]);
-    assert_eq!(pop_import(&mut q, Some("local/b"), false, false, 4), None);
-    assert_eq!(pop_import(&mut q, Some("local/b"), false, false, 5).as_deref(), Some("local/b.ysm"));
-    assert_eq!(pop_import(&mut q, Some("local/b"), false, false, 20), None);
-    assert_eq!(pop_import(&mut q, None, true, false, 25), None);
-    assert_eq!(pop_import(&mut q, None, false, true, 40).as_deref(), Some("local/a.ysm"));
-    assert_eq!(pop_import(&mut q, None, true, false, 50).as_deref(), Some("local/c.ysm"));
-    assert!(q.is_empty());
+    assert_eq!(pop_import(&mut q, Some("local/b"), None, 4), None);
+    assert_eq!(pop_import(&mut q, Some("local/b"), None, 5).as_deref(), Some("local/b.ysm"));
+    assert_eq!(pop_import(&mut q, None, None, 20), None);
+    assert_eq!(pop_import(&mut q, None, Some("local/c"), 30).as_deref(), Some("local/c.ysm"));
+    assert_eq!(q.len(),1);
+}
+
+#[test]
+fn catalog_never_keeps_unselected_models_in_game() {
+    let mut state=State::default();
+    queue_files(&mut state, (0..30).map(|i|(format!("local/model{i}.ysm"),1)).collect());
+    assert_eq!(state.models.len(),30);
+    assert!(state.models.iter().all(|m|!m.resident));
+    state.selected=Some("local/model0".into());
+    for m in &mut state.models {m.resident=true;}
+    prune_residents(&mut state,&[]);
+    assert_eq!(state.models.iter().filter(|m|m.resident).count(),1);
+    assert_eq!(state.models.len(),30);
+    assert_eq!(state.models.iter().find(|m|m.resident).unwrap().id,"local/model0");
+}
+
+#[test]
+fn thumbnail_residency_releases_real_pixel_allocations() {
+    let mut state=State::default();
+    queue_files(&mut state,(0..4).map(|i|(format!("local/model{i}.ysm"),1)).collect());
+    state.selected=Some("local/model0".into());
+    for m in &mut state.models {
+        m.resident=true;
+        m.textures.push(model::Texture{name:"skin".into(),png:vec![],width:256,height:256,rgba:Some(vec![42;256*256*4]),decode_failed:false});
+    }
+    let visible=vec!["local/model1".into(),"local/model2".into(),"local/model3".into()];
+    assert_eq!(prune_residents(&mut state,&visible),None);
+    assert_eq!(state.models.iter().filter(|m|m.resident).count(),2);
+    assert_eq!(state.models.iter().map(|m|m.textures.len()).sum::<usize>(),2);
+    state.card_cache.push(CardThumbCache{model:"local/model1".into(),texture:0,pixels:vec![1;4]});
+    assert_eq!(prune_residents(&mut state,&visible).as_deref(),Some("local/model2"));
+    assert_eq!(state.models.iter().filter(|m|m.resident).count(),1);
+    assert_eq!(state.card_cache[0].pixels,vec![1;4]);
+    assert!(state.pending.iter().any(|k|sources::model_id_of(k)=="local/model1"));
 }
 
 /// Queues `.ysm` files not seen yet (or changed since) for parsing.
@@ -1076,6 +1132,7 @@ fn queue_files(state: &mut State, files: Vec<(String, u64)>) {
             continue;
         }
         state.seen.insert(name.clone(), modified);
+        state.card_failures.remove(&sources::model_id_of(&name));
         if previous.is_some() {
             let id = sources::model_id_of(&name);
             state.models.retain(|model| model.id != id);
@@ -1090,10 +1147,16 @@ fn queue_files(state: &mut State, files: Vec<(String, u64)>) {
                 state.card_job = None;
             }
         }
+        let id=sources::model_id_of(&name);
+        if !state.models.iter().any(|m|m.id==id) {
+            let display=id.rsplit('/').next().unwrap_or(&id).to_owned();
+            state.models.push(model::ModelEntry::placeholder(id,display));
+        }
         if !state.pending.contains(&name) {
             if state.selected.as_deref()==Some(sources::model_id_of(&name).as_str()){state.pending.push_front(name);}else{state.pending.push_back(name);}
         }
     }
+    state.models.sort_by(|a,b|a.id.cmp(&b.id));
 }
 
 fn model_id_of(file_name: &str) -> String {
@@ -1289,6 +1352,9 @@ fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
     };
     match upload {
         Ok((_width, _height, mirror)) => {
+            // The GPU owns the uploaded pixels; encoded skins can be decoded on demand.
+            let texture=&mut state.models[index].textures[texture_index];
+            if !texture.png.is_empty() {texture.rgba=None;}
             state.active = Some(ActiveTextures {
                 model: model_id,
                 texture: texture_index,
@@ -1511,9 +1577,8 @@ fn debug_lines(state: &State, _host: &dyn ClientHost) -> Vec<String> {
     ));
     if let Some(entry)=state.selected.as_deref().and_then(|id|state.models.iter().find(|m|m.id==id)){
         lines.push(format!("动画资源：{} 个动作 / {} 个控制器",entry.anims.animations.len(),entry.controllers.controllers.len()));
-        lines.push(format!("原版默认动画：{} 个（仅缺失动作回退）",crate::default_animation::bank().animations.len()));
-        if entry.anims.animations.is_empty(){lines.push("模型没有自带动画，使用原版默认动画补齐".to_owned());}
     }
+    lines.push(format!("Resident models: {}",state.models.iter().filter(|m|m.resident).count()));
     if !state.pending.is_empty(){lines.push(format!("待加载模型：{}",state.pending.len()));}
     lines.push(format!(
         "缓存：热={} 冷={} 已清理={}",
@@ -3231,7 +3296,7 @@ impl Hooks for Ysm {
             }
         });
         // Two-pool cache sweep, bounded to one small batch every 10 seconds.
-        if now.saturating_sub(with_state(|state| state.last_cache_sweep)) >= 10_000 {
+        if !host.playing() && now.saturating_sub(with_state(|state| state.last_cache_sweep)) >= 10_000 {
             let stats = storage::maintain(&*host, now);
             with_state(|state| {
                 state.last_cache_sweep = now;
@@ -3345,10 +3410,18 @@ impl Hooks for Ysm {
                 queue_files(state, files);
             }
             let full_catalog = host.mod_screen() == Some(MOD) && !state.quick_menu;
-            let idle = host.mod_screen()!=Some(MOD) &&
-                (!host.playing() || !state.preview_pose.as_ref().is_some_and(|p| p.walk_speed>0.05));
-            pop_import(&mut state.pending, state.selected.as_deref(), full_catalog, idle, work_tick)
+            let visible=visible_cards(state,full_catalog);
+            let card=prune_residents(state,&visible);
+            pop_import(&mut state.pending, state.selected.as_deref(), card.as_deref(), work_tick)
         });
+        let stale=with_state(|state| {
+            if state.active.as_ref().is_some_and(|a|state.selected.as_deref()!=Some(a.model.as_str()) ||
+                !state.models.iter().any(|m|m.id==a.model && m.resident)) {
+                state.anims.clear();
+                state.active.take()
+            } else {None}
+        });
+        if let Some(active)=stale {free_textures(host,&active);}
         let did_import=job.is_some();
         if let Some(name) = job {
             let id = sources::model_id_of(&name);
@@ -3390,7 +3463,6 @@ impl Hooks for Ysm {
                     state.models.retain(|model| model.id != id);
                     state.models.push(entry);
                     state.models.sort_by(|a, b| a.id.cmp(&b.id));
-                    state.card_cache.retain(|cache| cache.model != id);
                     if state.preview_cache.as_ref().is_some_and(|cache| cache.model == id) {
                         state.preview_cache = None;
                     }
@@ -3402,6 +3474,7 @@ impl Hooks for Ysm {
                     }
                 }
                 Err(error) => {
+                    state.card_failures.insert(id.clone());
                     log::warn!("ysm: cannot load {name}: {error}");
                     state.import_status = Some(format!("导入 {name} 失败：{error}"));
                 }
@@ -3432,11 +3505,9 @@ impl Hooks for Ysm {
             }
             // A new texture upload and native mesh creation must not stack
             // in the same tick. A catalog import also owns its tick budget.
-            let already_active=state.active.as_ref().is_some_and(|a|state.selected.as_deref()==Some(a.model.as_str())&&state.texture_index==a.texture);
             if work_tick%5!=0&&!did_import{activate_textures(&mut *host,state);}
             // Retained meshes were slower on the user's iOS device; do not
             // allocate or submit them. The original quad path is restored.
-            let _ = already_active;
 
             if work_tick%10==0 && host.mod_screen()!=Some(MOD){trim_decoded_textures(state);}
             if state.dirty && host.millis().saturating_sub(state.saved_at) > 400 {
@@ -3667,7 +3738,6 @@ impl Hooks for Ysm {
         }
         let cues = if hidden.is_empty() {
             render::draw(
-                &entry.id,
                 &entry.geo,
                 &animation,
                 &pose,
@@ -3678,7 +3748,6 @@ impl Hooks for Ysm {
             )
         } else {
             render::draw_bones_hiding(
-                &entry.id,
                 &entry.geo,
                 &animation,
                 &pose,

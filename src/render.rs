@@ -231,68 +231,66 @@ pub fn base_vars(pose: &PoseInput, tick: f64) -> Vec<(&'static str, f64)> {
     ]
 }
 
-fn qualified_leaf(name:&str)->Option<&str>{
-    let (prefix,leaf)=name.rsplit_once('.')?;
-    ((prefix.eq_ignore_ascii_case("animation")||prefix.get(..10).is_some_and(|s|s.eq_ignore_ascii_case("animation.")))&&!leaf.is_empty()).then_some(leaf)
-}
 fn is_parallel_name(name: &str, pre: bool) -> Option<u32> {
-    let trimmed=name.trim();
-    let trimmed=qualified_leaf(trimmed).unwrap_or(trimmed);
+    let trimmed = name.trim();
+    // Animation keys are normally already lowercase; only allocate when an
+    // uppercase variant actually shows up.
     let lower;
     let lower = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-        lower=trimmed.to_ascii_lowercase();lower.as_str()
-    }else{trimmed};
-    let rest=if pre{lower.strip_prefix("pre_parallel").or_else(||lower.strip_prefix("preparallel"))?}
-             else{lower.strip_prefix("parallel")?};
-    let rest=rest.trim_start_matches('_');
-    if rest.is_empty(){Some(0)}else{rest.parse::<u32>().ok()}
-}
-
-/// Model-provided names take precedence, even explicit empty clips. For
-/// imported Bedrock names allow a unique qualified suffix only; never use
-/// HashMap iteration order to select between two different custom clips.
-fn model_lookup<'a>(anims:&'a AnimFile,name:&str)->Option<&'a Animation>{
-    if let Some(a)=anims.get(name){return Some(a)}
-    let mut exact=anims.animations.iter().filter(|(k,_)|k.eq_ignore_ascii_case(name));
-    if let Some((_,a))=exact.next(){return exact.next().is_none().then_some(a)}
-    if name.starts_with("animation."){return None}
-    let mut qualified=anims.animations.iter().filter(|(k,_)|qualified_leaf(k).is_some_and(|s|s.eq_ignore_ascii_case(name)));
-    let (_,a)=qualified.next()?;
-    qualified.next().is_none().then_some(a)
-}
-
-/// Default YSM main and arm bank supplies only missing animations; the
-/// originally declared AnimFile is unchanged (including debug/roulette keys).
-fn anim_lookup<'a>(anims:&'a AnimFile,name:&str)->Option<&'a Animation>{
-    model_lookup(anims,name).or_else(||crate::default_animation::get(name))
-}
-
-/// Parallel layers in ascending priority order. An explicitly declared empty
-/// layer suppresses the corresponding default, just as a custom clip does.
-fn parallel_layers<'a>(anims:&'a AnimFile,pre:bool)->Vec<&'a Animation>{
-    const PRE:[&str;8]=["pre_parallel0","pre_parallel1","pre_parallel2","pre_parallel3","pre_parallel4","pre_parallel5","pre_parallel6","pre_parallel7"];
-    const POST:[&str;8]=["parallel0","parallel1","parallel2","parallel3","parallel4","parallel5","parallel6","parallel7"];
-    let mut found=Vec::new();
-    let mut present=0u8;
-    for (name,animation) in &anims.animations{
-        let Some(i)=is_parallel_name(name,pre)else{continue};
-        if i<8{present|=1u8<<i;}
-        if !animation.bones.is_empty()||!animation.timeline.is_empty(){found.push((i,name.as_str(),animation));}
-    }
-    for (i,name) in (if pre{PRE}else{POST}).into_iter().enumerate(){
-        if !anims.animations.is_empty() { break; }
-        if present&(1u8<<i)!=0{continue}
-        if let Some(a)=crate::default_animation::get(name){
-            if !a.bones.is_empty()||!a.timeline.is_empty(){found.push((i as u32,name,a));}
+        lower = trimmed.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        trimmed
+    };
+    let rest = if pre {
+        if let Some(rest) = lower.strip_prefix("pre_parallel") {
+            rest
+        } else if let Some(rest) = lower.strip_prefix("preparallel") {
+            rest
+        } else {
+            return None;
         }
+    } else if let Some(rest) = lower.strip_prefix("parallel") {
+        rest
+    } else {
+        return None;
+    };
+    let rest = rest.trim_start_matches(|c: char| !c.is_ascii_digit());
+    if rest.is_empty() {
+        Some(0)
+    } else {
+        rest.parse::<u32>().ok()
     }
-    found.sort_by(|a,b|a.0.cmp(&b.0).then_with(||a.1.cmp(b.1)));
-    found.into_iter().map(|(_,_,a)|a).collect()
+}
+
+/// Parallel layers in ascending priority order (`pre_parallel0..7`, `parallel0..7`;
+/// also accepts `pre_parallel_0`, `parallel_3`, etc.).
+fn parallel_layers<'a>(anims: &'a AnimFile, pre: bool) -> Vec<&'a Animation> {
+    let mut found: Vec<(u32, &str, &'a Animation)> = anims
+        .animations
+        .iter()
+        .filter_map(|(name, animation)| {
+            let index = is_parallel_name(name, pre)?;
+            (!animation.bones.is_empty() || !animation.timeline.is_empty())
+                .then_some((index, name.as_str(), animation))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    found.into_iter().map(|(_, _, animation)| animation).collect()
+}
+
+fn anim_lookup<'a>(anims: &'a AnimFile, name: &str) -> Option<&'a Animation> {
+    anims.get(name).or_else(|| {
+        anims
+            .animations
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, animation)| animation)
+    })
 }
 
 fn pick_first<'a>(anims: &'a AnimFile, names: &[&str]) -> Option<&'a Animation> {
-    names.iter().find_map(|name| model_lookup(anims, name))
-        .or_else(|| names.iter().find_map(|name| crate::default_animation::get(name)))
+    names.iter().find_map(|name| anim_lookup(anims, name))
 }
 
 fn tick_for(animation: &Animation, elapsed: f64) -> f64 {
@@ -383,11 +381,6 @@ fn state_animation<'a>(anims: &'a AnimFile, pose: &PoseInput) -> Option<&'a Anim
             },
         );
     }
-    if !pose.on_ground || pose.jumping {
-        if let Some(animation) = pick_first(anims, &["jump", "idle"]) {
-            return Some(animation);
-        }
-    }
     if pose.sprinting && moving {
         if let Some(animation) = pick_first(anims, &["run", "walk"]) {
             return Some(animation);
@@ -395,6 +388,11 @@ fn state_animation<'a>(anims: &'a AnimFile, pose: &PoseInput) -> Option<&'a Anim
     }
     if moving {
         if let Some(animation) = pick_first(anims, &["walk", "run"]) {
+            return Some(animation);
+        }
+    }
+    if !pose.on_ground || pose.jumping {
+        if let Some(animation) = pick_first(anims, &["jump", "idle"]) {
             return Some(animation);
         }
     }
@@ -527,14 +525,14 @@ pub fn choose<'a>(
             continue;
         }
         let key = format!("{prefix}:{kind}");
-        if let Some(animation) = model_lookup(anims, &key).or_else(|| anims.animations.is_empty().then(|| crate::default_animation::get(&key)).flatten()) {
+        if let Some(animation) = anim_lookup(anims, &key) {
             if !ordered.iter().any(|existing| existing.name == animation.name) {
                 ordered.push(animation);
             }
         }
     }
     if pose.swing_sword {
-        if let Some(animation) = model_lookup(anims, "swing:sword").or_else(|| anims.animations.is_empty().then(|| crate::default_animation::get("swing:sword")).flatten()) {
+        if let Some(animation) = anim_lookup(anims, "swing:sword") {
             if !ordered.iter().any(|existing| existing.name == animation.name) {
                 ordered.push(animation);
             }
@@ -548,12 +546,11 @@ pub fn choose<'a>(
         };
         let keyed = format!("{prefix}:{kind}");
         let animation = if !kind.is_empty() {
-            model_lookup(anims, &keyed).or_else(|| anims.animations.is_empty().then(|| crate::default_animation::get(&keyed)).flatten())
+            anim_lookup(anims, &keyed)
         } else {
             None
         }
-        .or_else(|| [prefix, "use_mainhand"].iter().find_map(|n| model_lookup(anims, n)))
-        .or_else(|| anims.animations.is_empty().then(|| pick_first(anims, &[prefix, "use_mainhand"])).flatten());
+        .or_else(|| pick_first(anims, &[prefix, "use_mainhand"]));
         if let Some(animation) = animation {
             if !ordered.iter().any(|existing| existing.name == animation.name) {
                 ordered.push(animation);
@@ -615,7 +612,7 @@ pub fn choose_with_override<'a>(
         memory.override_name.clear();
         return layers;
     };
-    let Some(animation) = model_lookup(anims, name) else {
+    let Some(animation) = anim_lookup(anims, name) else {
         memory.override_name.clear();
         return layers;
     };
@@ -999,7 +996,6 @@ pub fn subtree_mask(model: &Model, roots: &[usize]) -> Vec<bool> {
 /// restricts drawing to the given bones and all their descendants; `hidden`
 /// removes the given bones and their descendants.
 pub fn draw_world(
-    id: &str,
     model: &Model,
     world: &[Affine],
     visible: &[bool],
@@ -1011,15 +1007,7 @@ pub fn draw_world(
 ) {
     let allowed = subtree.map(|roots| subtree_mask(model, roots));
     let blocked = hidden.map(|roots| subtree_mask(model, roots));
-    // Default to the original renderer after reported iOS regression with kept meshes.
-    let _ = id;
-    draw_bone_range(model,world,visible,sprite,mirror_sprite,draw,allowed.as_deref(),blocked.as_deref(),0..model.bones.len());
-}
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_bone_range(model:&Model,world:&[Affine],visible:&[bool],sprite:&str,mirror_sprite:Option<&str>,draw:&mut dyn BlockEntityDrawContext,
-    allowed:Option<&[bool]>,blocked:Option<&[bool]>,range:std::ops::Range<usize>) {
-    for index in range {
-        let bone=&model.bones[index];
+    for (index, bone) in model.bones.iter().enumerate() {
         if bone.never_render
             || !visible.get(index).copied().unwrap_or(true)
             || allowed.as_ref().is_some_and(|a| !a[index])
@@ -1028,7 +1016,12 @@ pub(crate) fn draw_bone_range(model:&Model,world:&[Affine],visible:&[bool],sprit
             continue;
         }
         for cube in &bone.cubes {
-            let cube_matrix=cube.matrix();
+            let pivot = cube.pivot;
+            let cube_matrix = Affine::translate(pivot[0], pivot[1], pivot[2])
+                .mul(&Affine::rotate_z(cube.rotation[2]))
+                .mul(&Affine::rotate_y(cube.rotation[1]))
+                .mul(&Affine::rotate_x(cube.rotation[0]))
+                .mul(&Affine::translate(-pivot[0], -pivot[1], -pivot[2]));
             let matrix = world[index].mul(&cube_matrix);
             for quad in &cube.quads {
                 let corners = quad
@@ -1055,7 +1048,6 @@ pub(crate) fn draw_bone_range(model:&Model,world:&[Affine],visible:&[bool],sprit
 /// Draws the model (or a subtree of it) with the chosen sprites and returns
 /// animation cues.
 pub fn draw_bones(
-    id: &str,
     model: &Model,
     layers: &[ActiveLayer],
     pose: &PoseInput,
@@ -1065,12 +1057,11 @@ pub fn draw_bones(
     draw: &mut dyn BlockEntityDrawContext,
     subtree: Option<&[usize]>,
 ) -> Vec<Cue> {
-    draw_bones_impl(id,model, layers, pose, sprite, mirror_sprite, physics, draw, subtree, None)
+    draw_bones_impl(model, layers, pose, sprite, mirror_sprite, physics, draw, subtree, None)
 }
 
 /// Draws the whole model except the subtrees rooted at `hidden` bones.
 pub fn draw_bones_hiding(
-    id: &str,
     model: &Model,
     layers: &[ActiveLayer],
     pose: &PoseInput,
@@ -1080,11 +1071,10 @@ pub fn draw_bones_hiding(
     draw: &mut dyn BlockEntityDrawContext,
     hidden: &[usize],
 ) -> Vec<Cue> {
-    draw_bones_impl(id,model, layers, pose, sprite, mirror_sprite, physics, draw, None, Some(hidden))
+    draw_bones_impl(model, layers, pose, sprite, mirror_sprite, physics, draw, None, Some(hidden))
 }
 
 fn draw_bones_impl(
-    id: &str,
     model: &Model,
     layers: &[ActiveLayer],
     pose: &PoseInput,
@@ -1113,7 +1103,7 @@ fn draw_bones_impl(
         );
     }
     let (world, visible, _) = bone_matrices(model, layers, pose, physics);
-    draw_world(id,model, &world, &visible, sprite, mirror_sprite, draw, subtree, hidden);
+    draw_world(model, &world, &visible, sprite, mirror_sprite, draw, subtree, hidden);
     cues
 }
 
@@ -1121,7 +1111,6 @@ fn draw_bones_impl(
 /// mirrored faces, the horizontally flipped copy) into `draw`'s entity frame,
 /// and returns animation cues.
 pub fn draw(
-    id: &str,
     model: &Model,
     layers: &[ActiveLayer],
     pose: &PoseInput,
@@ -1130,7 +1119,7 @@ pub fn draw(
     physics: &mut PhysicsBank,
     draw: &mut dyn BlockEntityDrawContext,
 ) -> Vec<Cue> {
-    draw_bones(id,model, layers, pose, sprite, mirror_sprite, physics, draw, None)
+    draw_bones(model, layers, pose, sprite, mirror_sprite, physics, draw, None)
 }
 
 /// Evaluates a Molang condition against a frame's base variables.
@@ -1143,78 +1132,4 @@ pub fn eval_condition(expr: &str, pose: &PoseInput, tick: f64) -> bool {
         .replace("v.", "variable.")
         .replace("c.", "ctrl.");
     molang::parse_cached(&normalized).is_ok_and(|p| p.eval(&mut vars) != 0.0)
-}
-#[cfg(test)]
-mod original_default_tests{
- use super::*;
- use crate::anim;
- #[test]fn absent_animation_bank_uses_idle_run_jump_and_real_walk_keys(){
-  let a=AnimFile::default();
-  let mut p=PoseInput::default();
-  assert_eq!(state_animation(&a,&p).unwrap().name,"idle");
-  p.walk_speed=1.;
-  let walk=state_animation(&a,&p).unwrap();
-  assert_eq!(walk.name,"walk");
-  let mut changed=false;
-  for b in &walk.bones{
-   if b.rotation.is_empty(){continue}
-   let mut v=Vars::new(&[("query.ground_speed",1.),("query.anim_time",0.)]);
-   let start=b.rotation.sample(0.,true,&mut v);
-   v.set("query.anim_time",0.33);
-   let end=b.rotation.sample(6.6,true,&mut v);
-   changed|=(0..3).any(|i|(start[i]-end[i]).abs()>0.01);
-  }
-  assert!(changed,"original walk clip must animate actual keyframes");
-  p.sprinting=true;assert_eq!(state_animation(&a,&p).unwrap().name,"run");
-  p.on_ground=false;assert_eq!(state_animation(&a,&p).unwrap().name,"jump");
-  assert!(a.animations.is_empty(),"fallback must not copy clips into every model");
- }
- #[test]
- #[ignore = "optional host-provided model fixtures; set YSM_SAMPLE_MODEL_ROOT"]
- fn real_sample_rigs_with_no_animation_use_the_shared_bank(){
-  fn scan(dir:&std::path::Path,out:&mut Vec<std::path::PathBuf>){
-   for entry in std::fs::read_dir(dir).unwrap().flatten(){
-    let path=entry.path();
-    if entry.file_type().unwrap().is_dir(){scan(&path,out)}
-    else if path.file_name().is_some_and(|x|x=="main.json"){out.push(path);}
-   }
-  }
-  let root=std::env::var_os("YSM_SAMPLE_MODEL_ROOT").expect("set fixture directory");
-  let mut files=Vec::new();scan(std::path::Path::new(&root),&mut files);
-  assert!(!files.is_empty());
-  let start=std::time::Instant::now();let bank=crate::default_animation::bank();
-  println!("default bank {} clips, one-time parse {:?}",bank.animations.len(),start.elapsed());
-  let mut changed=0;
-  for path in &files{
-   let text=std::fs::read_to_string(path).unwrap();
-   let model=crate::geo::parse(text.trim_start_matches(char::from_u32(0xfeff).unwrap())).expect("fixture geometry");
-   let a=AnimFile::default();let controllers=ControllerFile::default();
-   let mut memory=AnimMemory::default();let mut physics=PhysicsBank::default();
-   let mut p=PoseInput{walk_speed:1.,..Default::default()};
-   let mut eval=|p:&PoseInput|{
-    let values=base_vars(p,0.);let mut v=Vars::new(&values);
-    let layers=choose(&a,&controllers,&mut memory,p,&mut v,p.age);
-    assert!(layers.iter().any(|l|l.animation.name=="walk"));
-    bone_matrices(&model,&layers,p,&mut physics).0
-   };
-   let first=eval(&p);p.age=6.6;p.walk_position=6.6;let second=eval(&p);
-   assert_eq!(first.len(),model.bones.len());
-   assert!(first.iter().chain(&second).all(|m|m.0.iter().flatten().all(|n|n.is_finite())));
-   if first.iter().zip(&second).any(|(x,y)|x.0.iter().flatten().zip(y.0.iter().flatten()).any(|(a,b)|(a-b).abs()>0.001)){changed+=1;}
-  }
-  println!("{} / {} actual supplied model rigs change finite bone matrices with default walk",changed,files.len());
-  assert_eq!(changed,files.len());
- }
- #[test]fn supplied_empty_and_uniquely_qualified_clips_win(){
-  let a=anim::parse(r#"{"animations":{"walk":{},"animation.fox.run":{"loop":true},"parallel0":{}}}"#).unwrap();
-  assert!(std::ptr::eq(anim_lookup(&a,"walk").unwrap(),a.get("walk").unwrap()));
-  assert_eq!(anim_lookup(&a,"run").unwrap().name,"animation.fox.run");
-  assert!(!parallel_layers(&a,false).iter().any(|p|p.name=="parallel0"));
-  assert!(parallel_layers(&a,true).is_empty()); // preserve authored controller stack
-  let authored=anim::parse(r#"{"animations":{"pre_parallel0":{"bones":{"Head":{"rotation":[0,1,0]}}}}}"#).unwrap();
-  assert_eq!(parallel_layers(&authored,true).len(),1);
-  let b=anim::parse(r#"{"animations":{"animation.a.walk":{},"animation.b.walk":{}}}"#).unwrap();
-  assert!(model_lookup(&b,"walk").is_none());assert_eq!(anim_lookup(&b,"walk").unwrap().name,"walk");
-  assert!(model_lookup(&a,"idle").is_none());
- }
 }

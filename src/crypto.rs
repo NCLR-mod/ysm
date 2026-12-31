@@ -70,14 +70,18 @@ fn aes_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
     let plain = cipher
         .decrypt_padded_mut::<Pkcs7>(&mut buf)
         .map_err(|_| "AES-CBC padding is invalid".to_owned())?;
-    Ok(plain.to_vec())
+    let len=plain.len();
+    buf.truncate(len);
+    Ok(buf)
 }
 
-fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+const MAX_DECODED:usize=64<<20;
+fn inflate(data: &[u8], limit:usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    flate2::read::ZlibDecoder::new(data)
+    flate2::read::ZlibDecoder::new(data).take((limit+1) as u64)
         .read_to_end(&mut out)
         .map_err(|e| format!("zlib: {e}"))?;
+    if out.len()>limit {return Err("zlib model exceeds memory limit".into());}
     Ok(out)
 }
 
@@ -100,6 +104,7 @@ fn md5_bytes(data: &[u8]) -> [u8; 16] {
 /// archive files; V3 decrypts to the single binary model container; V4 (YSGP2)
 /// returns its decoded chunks.
 pub fn read(data: &[u8]) -> Result<Container, String> {
+    if data.len()>MAX_DECODED {return Err("model input exceeds 64 MiB".into());}
     let Some(magic) = be_u32(data, 0) else {
         return Err("file is too short".into());
     };
@@ -157,6 +162,7 @@ pub fn read(data: &[u8]) -> Result<Container, String> {
 
 fn read_v1(payload: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files = Vec::new();
+    let mut remaining=MAX_DECODED;
     let mut offset = 0usize;
     while offset < payload.len() {
         let rest = &payload[offset..];
@@ -171,7 +177,9 @@ fn read_v1(payload: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         let iv = rest.get(at + 20..at + 36).ok_or("truncated iv")?;
         let cipher = rest.get(at + 36..at + 36 + size).ok_or("truncated data")?;
         let plain = aes_decrypt(key, iv, cipher)?;
-        files.push((name, inflate(&plain)?));
+        let decoded=inflate(&plain,remaining)?;
+        remaining-=decoded.len();
+        files.push((name,decoded));
         offset += at + 36 + size;
     }
     Ok(files)
@@ -179,6 +187,7 @@ fn read_v1(payload: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 
 fn read_v2(payload: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files = Vec::new();
+    let mut remaining=MAX_DECODED;
     let mut offset = 0usize;
     while offset < payload.len() {
         let rest = &payload[offset..];
@@ -212,7 +221,9 @@ fn read_v2(payload: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             return Err(format!("V2 file key length {} is not 16", real_key.len()));
         }
         let plain = aes_decrypt(&real_key, iv, cipher)?;
-        files.push((name, inflate(&plain)?));
+        let decoded=inflate(&plain,remaining)?;
+        remaining-=decoded.len();
+        files.push((name,decoded));
         offset += at + 8 + key_len + 16 + size;
     }
     Ok(files)
@@ -521,9 +532,10 @@ pub fn zstd_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut decoder =
         ruzstd::decoding::StreamingDecoder::new(std::io::Cursor::new(data)).map_err(|e| format!("zstd: {e}"))?;
     let mut out = Vec::new();
-    decoder
+    decoder.take((MAX_DECODED+1) as u64)
         .read_to_end(&mut out)
         .map_err(|e| format!("zstd: {e}"))?;
+    if out.len()>MAX_DECODED {return Err("zstd model exceeds memory limit".into());}
     Ok(out)
 }
 
@@ -608,7 +620,7 @@ pub fn read_v3(full: &[u8]) -> Result<Vec<u8>, String> {
 // ---------------------------------------------------------------------------
 
 const V4_MAGIC: [u8; 10] = [0xEF, 0xBB, 0xBF, b'Y', b'S', b'G', b'P', b'2', b'\n', b'\n'];
-const V4_MAX_DECODED_CHUNK: usize = 512 * 1024 * 1024;
+const V4_MAX_DECODED_CHUNK: usize = MAX_DECODED;
 
 pub struct V4Container {
     pub version: String,
@@ -712,6 +724,7 @@ pub fn read_v4_cached(data: &[u8], cached: Option<Container>) -> Result<V4Contai
     let mut table = V4Cursor::new(data, table_offset);
     let mut entries = Vec::new();
     let mut cursor = data_offset;
+    let mut decoded_total=0usize;
     for index in 0..chunk_count {
         let type_ = table.short_string()?;
         let encoding = table.short_string()?;
@@ -736,6 +749,12 @@ pub fn read_v4_cached(data: &[u8], cached: Option<Container>) -> Result<V4Contai
                 return Err("YSGP2 verification chunk descriptor is invalid".into());
             }
         }
+        let decoded=if encoding=="zstd" {
+            if decode_size<0 {return Err("negative YSGP2 decoded size".into());}
+            decode_size as usize
+        } else {size as usize};
+        decoded_total=decoded_total.checked_add(decoded).ok_or("YSGP2 size overflow")?;
+        if decoded_total>MAX_DECODED {return Err("YSGP2 model exceeds 64 MiB decoded limit".into());}
         cursor = offset + size as usize;
         entries.push((type_, encoding, offset, size as usize, decode_size, hash));
     }
@@ -880,4 +899,14 @@ fn v1_decoded_cache_roundtrip_skips_repeated_aes_and_inflate() {
     let warm_time=before.elapsed();
     assert_eq!(warm.files,cold.files);
     println!("synthetic 1 MiB cold AES+inflate {cold_time:?}; warm cache validate+decode {warm_time:?} (no filesystem I/O)");
+}
+
+#[test]
+fn zlib_limit_rejects_expansion_before_full_output() {
+    use std::io::Write;
+    let mut enc=flate2::write::ZlibEncoder::new(Vec::new(),flate2::Compression::default());
+    enc.write_all(&[7u8;4096]).unwrap();
+    let packed=enc.finish().unwrap();
+    assert!(inflate(&packed,1024).is_err());
+    assert_eq!(inflate(&packed,4096).unwrap(),vec![7u8;4096]);
 }
