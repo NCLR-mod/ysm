@@ -1,0 +1,7 @@
+# 0.2.8: iOS regression response
+
+Restore the user's prior world quad renderer rather than preparing/submitting experimental retained mesh chunks. Do not add default parallel or arm layers to an existing custom animation bank; prefer custom state clips before the original default fallback. The fallback still animates truly animation-less models.
+
+The previous cache contained timestamps only. A private mod-data decoded container cache uses the exact original source BLAKE3, version, and packet checksum. V4 reuses only decompressed chunks matching the original table hash and re-verifies the original signature on every warm read; legacy containers use their validated identical input cached after successful model construction (strict mode revalidates). This is not an export path. Bad/missing/old caches fall back to original import, source packs remain unchanged. 32 MiB per entry, 256 MiB / 128 entry generated-cache cap; only generated cache entries are pruned when needed. Raw loose folders continue to use their original loader. First load still has to decode and parse; warm loads still parse geometry/animation.
+
+Selected model imports are prioritized. Unselected cold loads spread between idle ticks and the picker instead of all being concentrated in it; preview raster work and cached card texture uploads avoid piling up, and preview refresh respects a real 180ms interval. Geometry, UVs, and in-game animation rate are unchanged. Actual iOS FPS must be compared with original 0.2.3.

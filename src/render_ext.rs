@@ -29,22 +29,25 @@ fn active<'a>(models: &'a [ModelEntry], active: &Option<crate::ActiveTextures>) 
 /// a handle, so the pose comes from the world render's latest diagnostics when
 /// available and otherwise falls back to a clock-driven idle.
 pub fn player_pose(host: &dyn ClientHost, state: &crate::State) -> PoseInput {
-    if let Some(pose) = state.preview_pose.as_ref() {
-        return pose.clone();
-    }
-    let (age, walk_speed, on_ground) = state
-        .pose_debug
-        .as_ref()
-        .map_or((host.millis() as f64 / 50.0, 0.0, true), |&(age, speed, ground, ..)| {
-            (age, speed, ground)
-        });
-    PoseInput {
-        age,
-        walk_speed,
-        walk_position: (age * f64::from(walk_speed)) as f32,
-        on_ground,
-        ..PoseInput::default()
-    }
+    let mut pose = if let Some(pose) = state.preview_pose.as_ref() {
+        pose.clone()
+    } else {
+        let (age, walk_speed, on_ground) = state
+            .pose_debug
+            .as_ref()
+            .map_or((host.millis() as f64 / 50.0, 0.0, true), |&(age, speed, ground, ..)| {
+                (age, speed, ground)
+            });
+        PoseInput {
+            age,
+            walk_speed,
+            walk_position: (age * f64::from(walk_speed)) as f32,
+            on_ground,
+            ..PoseInput::default()
+        }
+    };
+    pose.extra_vars = crate::extra_vars_for_state(state);
+    pose
 }
 
 /// Picks the animation layers for an overlay using the same controller,
@@ -56,14 +59,18 @@ fn choose_animation<'a>(
     now: f64,
     override_name: Option<&str>,
 ) -> Vec<render::ActiveLayer<'a>> {
-    if let Some(name) = override_name {
-        if let Some(layers) = render::choose_override(&entry.anims, memory, pose, name) {
-            return layers;
-        }
-    }
     let values = render::base_vars(pose, pose.age - memory.start);
     let mut vars = molang::Vars::new(&values);
-    render::choose(&entry.anims, &entry.controllers, memory, pose, &mut vars, now)
+    render::apply_extra_vars(&mut vars, pose);
+    render::choose_with_override(
+        &entry.anims,
+        &entry.controllers,
+        memory,
+        pose,
+        &mut vars,
+        now,
+        override_name,
+    )
 }
 
 /// The animated top-left model (`RenderFirstPlayerBackground`).
@@ -90,9 +97,17 @@ pub fn background(
     // YSMClientMapper marks the exact bone `Background` and recursively gives
     // its descendants partMask 3; nested bones below the single model root
     // must be found too.
-    let bg = render::find_bones(&entry.geo, &["background"]);
+    let mut bg = render::find_bones(&entry.geo, &["background"]);
     if bg.is_empty() {
         return;
+    }
+    let hidden = crate::hidden_part_roots(state, entry);
+    if !hidden.is_empty() {
+        let blocked = render::subtree_mask(&entry.geo, &hidden);
+        bg.retain(|&index| !blocked.get(index).copied().unwrap_or(false));
+        if bg.is_empty() {
+            return;
+        }
     }
     let pose = player_pose(host, state);
     let now = host.millis() as f64;

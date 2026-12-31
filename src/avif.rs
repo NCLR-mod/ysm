@@ -15,7 +15,7 @@ use rav1d_safe::src::managed::{
 fn settings() -> Settings {
     let mut settings = Settings::default();
     settings.threads = 1;
-    settings.frame_size_limit = 4096 * 4096;
+    settings.frame_size_limit = 2048 * 2048;
     // Scalar path: identical on wasm32 and host, avoids rav1d-safe's aarch64
     // NEON loop-restoration bounds bug on Apple Silicon.
     settings.cpu_level = CpuLevel::Scalar;
@@ -43,7 +43,7 @@ pub fn decode_avif(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let avif = AvifData::from_reader(&mut cursor).map_err(|e| format!("avif container: {e:?}"))?;
     let color = decode_obu(&avif.primary_item)?;
     let (width, height) = (color.width(), color.height());
-    if width == 0 || height == 0 || (width as usize) * (height as usize) > 4096 * 4096 {
+    if width == 0 || height == 0 || width > 2048 || height > 2048 {
         return Err("avif: invalid frame size".into());
     }
     let info = color.color_info();

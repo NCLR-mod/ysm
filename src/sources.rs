@@ -6,7 +6,7 @@
 use mod_api::{ClientHost, ConfigEntryKind, ConfigPath};
 use serde_json::Value;
 
-use crate::model::{self, ModelEntry, Texture};
+use crate::model::{self, ModelEntry};
 
 const MAX_DEPTH: usize = 8;
 const MAX_ENTRIES: usize = 2048;
@@ -143,6 +143,9 @@ fn scan_root(host: &dyn ClientHost, root: Root, folder: &str, out: &mut Vec<(Str
                 format!("{folder}/{name}")
             };
             if is_dir {
+                // Private generated cache and access stamps are not source models.
+                if folder.is_empty() && root == Root::Local &&
+                    matches!(name.as_str(), "decoded-cache-v1" | "cache") { continue; }
                 if let Some((manifest, stamp)) = find_manifest_stamp(host, root, &rel) {
                     // A raw model folder is a model boundary: do not descend.
                     let key = format!("{}{rel}/{manifest}", root.prefix());
@@ -176,6 +179,7 @@ pub(crate) fn read(host: &dyn ClientHost, key: &str) -> Result<Vec<u8>, String> 
     match root {
         Root::Local => {
             let path = ConfigPath::new(rel).map_err(|e| e.to_string())?;
+            if host.data_files().stat(&path).ok().flatten().is_some_and(|s|s.len>(64<<20)) {return Err("model file exceeds 64 MiB".into());}
             host.data_files().read(&path).map_err(|e| e.to_string())
         }
         #[cfg(feature = "global-dir")]
@@ -240,9 +244,11 @@ fn extract_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         if name.contains("..") || name.starts_with('/') {
             continue;
         }
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut entry, &mut buf).map_err(|e| e.to_string())?;
-        if out.iter().map(|(_, b)| b.len()).sum::<usize>() + buf.len() > MAX_BYTES {
+        let remaining=MAX_BYTES-out.iter().map(|(_,b)|b.len()).sum::<usize>();
+        if entry.size()>remaining as u64 {return Err("archive exceeds 64 MiB".into());}
+        let mut buf=Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut entry,(remaining+1) as u64),&mut buf).map_err(|e|e.to_string())?;
+        if buf.len()>remaining {
             return Err("archive exceeds 64 MiB".into());
         }
         out.push((name, buf));
@@ -270,13 +276,12 @@ fn extract_7z(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             if name.contains("..") || name.starts_with('/') {
                 return Ok(true);
             }
-            let mut buf = Vec::new();
-            std::io::copy(reader, &mut buf).map_err(crate::sevenz::Error::io)?;
-            if out.len() < MAX_FILES
-                && out.iter().map(|(_, b)| b.len()).sum::<usize>() + buf.len() <= MAX_BYTES
-            {
-                out.push((name, buf));
-            }
+            if out.len()>=MAX_FILES {return Ok(false);}
+            let remaining=MAX_BYTES-out.iter().map(|(_,b)|b.len()).sum::<usize>();
+            let mut buf=Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(reader,(remaining+1) as u64),&mut buf).map_err(crate::sevenz::Error::io)?;
+            if buf.len()>remaining {return Err(crate::sevenz::Error::other("archive exceeds 64 MiB"));}
+            out.push((name,buf));
             Ok(true)
         })
         .map_err(|e| e.to_string())?;
@@ -303,48 +308,56 @@ fn normalize_files(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>)>, Op
     let Some(manifest) = manifest else {
         return (files, None);
     };
-    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
-    let player = manifest.pointer("/files/player");
-    let model_path = player
-        .and_then(|p| p.pointer("/model/main"))
-        .and_then(Value::as_str);
-    let anim_path = player
-        .and_then(|p| p.pointer("/animation/main"))
-        .and_then(Value::as_str);
-    let textures: Vec<&str> = player
-        .and_then(|p| p.get("texture"))
-        .and_then(Value::as_array)
-        .map(|list| list.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-
-    if let Some((_, bytes)) = model_path.and_then(|p| find_file(&files, p)) {
-        out.push(("main.json".into(), bytes.clone()));
+    // Map manifest references by index first, then move the original byte
+    // buffers once. The old normalizer discarded every controller, extra
+    // animation, physics file and ysm.json itself.
+    let resolve=|wanted:&str|files.iter().position(|(name,_)|{
+        let want=wanted.trim_start_matches("./").to_ascii_lowercase();
+        let name=name.trim_start_matches("./").to_ascii_lowercase();
+        name==want||name.ends_with(&format!("/{want}"))
+    });
+    let player=manifest.pointer("/files/player");
+    let mut names:Vec<Option<String>>=vec![None;files.len()];
+    let mut map=|path:&str,alias:&str|{
+        if let Some(i)=resolve(path){if names[i].is_none(){names[i]=Some(alias.to_owned());}true}else{false}
+    };
+    if let Some(path)=player.and_then(|p|p.pointer("/model/main")).and_then(Value::as_str){
+        if !map(path,"main.json"){log::warn!("ysm: manifest main model missing: {path}");}
     }
-    if let Some((_, bytes)) = anim_path.and_then(|p| find_file(&files, p)) {
-        out.push(("main.animation.json".into(), bytes.clone()));
-    } else if let Some((_, bytes)) = files
-        .iter()
-        .find(|(name, _)| name.to_ascii_lowercase().ends_with("main.animation.json"))
-    {
-        out.push(("main.animation.json".into(), bytes.clone()));
-    }
-    for (i, path) in textures.iter().enumerate() {
-        if let Some((_, bytes)) = find_file(&files, path) {
-            out.push((format!("texture_{i}.png"), bytes.clone()));
+    if let Some(anim)=player.and_then(|p|p.get("animation")).and_then(Value::as_object){
+        if let Some(path)=anim.get("main").and_then(Value::as_str){
+            if !map(path,"main.animation.json"){log::warn!("ysm: declared main animation missing: {path}");}
+        }
+        for (i,(key,val)) in anim.iter().filter(|(k,_)|k.as_str()!="main").enumerate(){
+            if let Some(path)=val.as_str(){
+                let alias=if key.contains("arm"){format!("arm_{i}.animation.json")}else{format!("extra_{i}.animation.json")};
+                if !map(path,&alias){log::warn!("ysm: declared animation {key} missing: {path}");}
+            }
         }
     }
-    // Keep all other PNG/WebP textures so loose folders with no declared list still work.
-    let declared: Vec<*const u8> = textures
-        .iter()
-        .filter_map(|t| find_file(&files, t))
-        .map(|(_, b)| b.as_ptr())
-        .collect();
-    for (name, bytes) in &files {
-        let lower = name.to_ascii_lowercase();
-        if (lower.ends_with(".png") || lower.ends_with(".webp"))
-            && !declared.contains(&bytes.as_ptr())
-        {
-            out.push((name.clone(), bytes.clone()));
+    if let Some(controllers)=player.and_then(|p|p.get("animation_controllers")).and_then(Value::as_array){
+        for (i,path) in controllers.iter().filter_map(Value::as_str).enumerate(){
+            if !map(path,&format!("controller_{i}.json")){log::warn!("ysm: declared controller missing: {path}");}
+        }
+    }
+    if let Some(textures)=player.and_then(|p|p.get("texture")).and_then(Value::as_array){
+        for (i,path) in textures.iter().filter_map(Value::as_str).enumerate(){let _=map(path,&format!("texture_{i}.png"));}
+    }
+    drop(map);
+    // Fallback older manifests with conventional paths and keep extras,
+    // standalone controllers and the actual metadata/physics.
+    let main_mapped=names.iter().any(|name|name.as_deref()==Some("main.json"));
+    let anim_mapped=names.iter().any(|name|name.as_deref()==Some("main.animation.json"));
+    let mut out=Vec::new();
+    for ((name,bytes),alias) in files.into_iter().zip(names){
+        let lower=name.to_ascii_lowercase();
+        let base=base_name(&lower);
+        if let Some(alias)=alias{out.push((alias,bytes));}
+        else if (base=="main.json"&&!main_mapped) || (base=="main.animation.json"&&!anim_mapped) || base=="ysm.json"
+         || (base.ends_with(".animation.json")&&(base.contains("arm")||base.contains("extra")))
+         || (lower.contains("controller")&&lower.ends_with(".json"))||lower.ends_with("physics.json")
+         || [".png",".webp",".jpg",".jpeg",".avif"].iter().any(|ext|lower.ends_with(ext)){
+            out.push((name,bytes));
         }
     }
     (out, Some(manifest))
@@ -382,7 +395,7 @@ pub(crate) fn load(host: &dyn ClientHost, key: &str, bytes: &[u8]) -> Result<Mod
     let (root, rel) = split_key(key);
     let lower = rel.to_ascii_lowercase();
     if lower.ends_with(".mxc") || lower.ends_with(".ysm") {
-        return model::load_ysm(&id, bytes);
+        return model::load_ysm_cached(host, key, &id, bytes);
     }
     let mut files = if lower.ends_with(".zip") {
         extract_zip(bytes)?
@@ -399,7 +412,6 @@ pub(crate) fn load(host: &dyn ClientHost, key: &str, bytes: &[u8]) -> Result<Mod
         return Err("no model files found".into());
     }
     let (normalized, manifest) = normalize_files(files);
-    let manifest = manifest.clone();
     files = normalized;
     let mut entry = model::load_files(&id, files)?;
     // Raw folders with `ysm.json` may declare more than one texture variant;
@@ -412,4 +424,32 @@ pub(crate) fn load(host: &dyn ClientHost, key: &str, bytes: &[u8]) -> Result<Mod
 /// Snapshot of a model id as a safe, portable single file name.
 pub(crate) fn safe_file_name(id: &str) -> String {
     id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+ use super::*;
+ #[test]
+ fn declared_player_animations_and_controller_are_not_discarded(){
+  let files=vec![
+   ("ysm.json",r#"{"metadata":{"name":"demo"},"files":{"player":{"model":{"main":"geo/a.json"},"animation":{"main":"anim/stand.json","extra":"anim/dance.json","arm":"anim/held.json"},"animation_controllers":["logic/brain.json"]}},"properties":{"extra_animation":{"dance":"Dance"}}}"#),
+   ("geo/a.json",r#"{"minecraft:geometry":[{"description":{"identifier":"geometry.demo","texture_width":16,"texture_height":16},"bones":[{"name":"body","pivot":[0,0,0]}]}]}"#),
+   ("geo/vehicle/main.json",r#"invalid"#),
+   ("anim/stand.json",r#"{"animations":{"idle":{"loop":true,"bones":{"body":{"rotation":[0,0,1]}}}}}"#),
+   ("anim/dance.json",r#"{"animations":{"dance":{"loop":true,"bones":{"body":{"rotation":[0,10,0]}}}}}"#),
+   ("anim/held.json",r#"{"animations":{"hold_mainhand:sword":{"loop":true,"bones":{"body":{"rotation":[10,0,0]}}}}}"#),
+   ("logic/brain.json",r#"{"animation_controllers":{"controller.animation.test":{"initial_state":"standing","states":{"standing":{"animations":["idle"]}}}}}"#),
+  ].into_iter().map(|(p,b)|(p.to_owned(),b.as_bytes().to_vec())).collect();
+  let (files,_)=normalize_files(files);
+  assert_eq!(files.iter().filter(|(n,_)|n.ends_with("main.json")).count(),1);
+  let e=model::load_files("demo",files).unwrap();
+  assert!(e.anims.get("idle").is_some()&&e.anims.get("dance").is_some()&&e.anims.get("hold_mainhand:sword").is_some());
+  assert_eq!(e.controllers.controllers.len(),1);assert_eq!(e.roulette.entries.len(),1);
+ }
+ #[test]
+ fn missing_animation_is_not_invented(){
+  let files=vec![("ysm.json",r#"{"files":{"player":{"model":{"main":"main.json"},"animation":{"main":"missing.json"}}}}"#),("main.json",r#"{"minecraft:geometry":[{"description":{"identifier":"geometry.demo","texture_width":16,"texture_height":16},"bones":[{"name":"body","pivot":[0,0,0]}]}]}"#)].into_iter().map(|(n,v)|(n.to_owned(),v.as_bytes().to_vec())).collect();
+  let (files,_)=normalize_files(files);
+  let e=model::load_files("demo",files).unwrap();assert!(e.anims.animations.is_empty());
+ }
 }

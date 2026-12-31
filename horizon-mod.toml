@@ -1,6 +1,6 @@
 id = "ysm"
 name = "Yes Steve Model"
-version = "0.1.7"
+version = "0.2.10"
 description = "Yes Steve Model port for Horizon: replaces player models with custom Bedrock-style models loaded from .mxc, .ysm, .zip, .7z or raw model folders in both the instance model directory and the platform global model directory. Decrypts V1-V4 containers (V1/V2 AES+zlib, V3 CityHash/XChaCha/MT19937-64/modified-zstd, V4 YSGP2 chunked zstd), evaluates Molang and Semaweave V1 animation expressions, renders the model with textures and animations, and has an in-game model picker (Y) with native import."
 authors = ["tiaolou"]
 license = "MITNC"
@@ -13,5 +13,5 @@ wasm_memory_mib = 256
 wasm_call_budget_ms = 8000
 
 [wasm]
-sha512 = "19e641bd0aad8f95c6943c2739a8142f78d16f37016250de219ab4768c580212eb0e0d4a3411f90c94257a156e14c0794711f3508df5917181521841a3dd12e7"
+sha512 = "779f8187bc508bacb217ca167af9dec04fc0260e72354a49599fdf5299fd8fdd34aa24a39a610745b66cf15c44ab6e4aea09201fd3d9f4f7775631af85513364"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

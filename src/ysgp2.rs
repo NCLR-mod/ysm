@@ -716,14 +716,14 @@ fn channel_from(frames: &[RawKeyFrame]) -> Channel {
             end: end.map(|value| value.unwrap_or(ValueSource::Const(0.0))),
         });
     }
-    Channel {
-        frames: out,
-        total: frames
+    Channel::new(
+        out,
+        frames
             .windows(2)
             .map(|pair| (pair[1].start_tick - pair[0].start_tick).max(0.0))
             .sum::<f32>()
             .into(),
-    }
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -784,6 +784,7 @@ pub fn convert(chunks: &[(String, Vec<u8>)]) -> Result<(Model, AnimFile, Vec<Tex
                 mirror: false,
                 never_render: false,
                 cubes: vec![Cube {
+                    transform:std::sync::OnceLock::new(),
                     quads,
                     pivot: [0.0; 3],
                     rotation: [0.0; 3],
@@ -882,6 +883,7 @@ pub fn convert(chunks: &[(String, Vec<u8>)]) -> Result<(Model, AnimFile, Vec<Tex
                 Animation {
                     sound_effects: Vec::new(),
                     particle_effects: Vec::new(),
+                    timeline: Vec::new(),
                     name: raw.name.clone(),
                     length: raw.length,
                     looping: raw.looping,
@@ -903,6 +905,7 @@ pub fn convert(chunks: &[(String, Vec<u8>)]) -> Result<(Model, AnimFile, Vec<Tex
                     width: 0,
                     height: 0,
                     rgba: None,
+                    decode_failed:false,
                 });
             }
         }

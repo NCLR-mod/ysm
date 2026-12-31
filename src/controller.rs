@@ -26,10 +26,47 @@ impl Transition {
     }
 }
 
+/// One animation entry in a controller state. Bedrock allows either a plain
+/// name or a map whose key is the animation and whose value is a Molang
+/// condition (YSM models use `{"atk_idle": "ctrl.idle"}` heavily).
+#[derive(Clone, Debug, Default)]
+pub struct StateAnimation {
+    pub name: String,
+    pub condition: String,
+    program: Option<molang::Program>,
+}
+
+impl StateAnimation {
+    pub fn build(name: String, condition: Option<String>) -> Self {
+        let condition = condition.unwrap_or_default();
+        let program = if condition.trim().is_empty() {
+            None
+        } else {
+            compile_condition(&condition)
+        };
+        Self {
+            name,
+            condition,
+            program,
+        }
+    }
+
+    pub fn active(&self, vars: &mut Vars<'_>) -> bool {
+        if let Some(program) = &self.program {
+            return program.eval(vars) != 0.0;
+        }
+        if self.condition.trim().is_empty() {
+            return true;
+        }
+        molang::parse_cached(&normalize_condition(&self.condition))
+            .is_ok_and(|p| p.eval(vars) != 0.0)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct State {
     pub name: String,
-    pub animations: Vec<String>,
+    pub animations: Vec<StateAnimation>,
     pub transitions: Vec<Transition>,
     pub blend_transition: f64,
     pub on_entry: Vec<String>,
@@ -92,6 +129,50 @@ fn strings(value: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn state_animations(value: Option<&Value>) -> Vec<StateAnimation> {
+    let Some(list) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in list {
+        match item {
+            Value::String(text) if !text.is_empty() => {
+                out.push(StateAnimation::build(text.clone(), None));
+            }
+            Value::Object(map) => {
+                if let Some(name) = map
+                    .get("name")
+                    .or_else(|| map.get("animation"))
+                    .and_then(Value::as_str)
+                {
+                    if !name.is_empty() {
+                        let condition = map
+                            .get("condition")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        out.push(StateAnimation::build(name.to_owned(), condition));
+                        continue;
+                    }
+                }
+                for (name, condition) in map {
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let condition = match condition {
+                        Value::String(text) => Some(text.clone()),
+                        Value::Bool(true) => None,
+                        Value::Bool(false) => continue,
+                        _ => continue,
+                    };
+                    out.push(StateAnimation::build(name.clone(), condition));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 impl ControllerFile {
     pub fn parse(json: &str) -> Result<Self, String> {
         let root: Value = serde_json::from_str(&crate::geo::strip_json_comments(json))
@@ -118,7 +199,7 @@ impl ControllerFile {
                 }
                 list.push(State {
                     name: state_name.clone(),
-                    animations: strings(state.get("animations")),
+                    animations: state_animations(state.get("animations")),
                     transitions,
                     blend_transition: state
                         .get("blend_transition")
@@ -195,10 +276,10 @@ impl Runtime {
                 }
             }
             let Some(target) = next else {
-                return (state.animations.clone(), 0.0);
+                return (active_names(state, vars), 0.0);
             };
             let Some(next_state) = controller.states.iter().find(|s| s.name == *target) else {
-                return (state.animations.clone(), 0.0);
+                return (active_names(state, vars), 0.0);
             };
             for line in &state.on_exit {
                 let _ = molang::parse_cached(&normalize_condition(line)).map(|p| p.eval(vars));
@@ -213,10 +294,21 @@ impl Runtime {
             };
             self.state = next_state.name.clone();
             self.entered = now;
-            if blend > 0.0 {
-                return (next_state.animations.clone(), blend.clamp(0.0, 1.0));
-            }
+            // A controller transitions at most once per tick. Chaining several
+            // transitions in one update made 千咲's combo states (atk1_1start →
+            // atk2_1 → atk3_1, all blend 0 and all guarded by v.swing_sword)
+            // race through in a single frame.
+            return (active_names(next_state, vars), blend.clamp(0.0, 1.0));
         }
         (Vec::new(), 0.0)
     }
+}
+
+fn active_names(state: &State, vars: &mut Vars<'_>) -> Vec<String> {
+    state
+        .animations
+        .iter()
+        .filter(|animation| animation.active(vars))
+        .map(|animation| animation.name.clone())
+        .collect()
 }

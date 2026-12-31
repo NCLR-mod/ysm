@@ -6,10 +6,10 @@
 //! texture rectangle that reproduces the exact per-corner sampling.
 
 use crate::anim::{AnimFile, Animation, BoneAnim, Channel, Easing, Frame, ValueSource};
-use crate::controller::{Controller, ControllerFile, State, Transition};
+use crate::controller::{Controller, ControllerFile, State, StateAnimation, Transition};
 use crate::geo::{Bone, Cube, Model, Quad};
 use crate::molang;
-use crate::model::Texture;
+use crate::model::{RouletteButton, RouletteClassify, RouletteData, RouletteEntry, RouletteForm, Texture};
 
 /// One Molang value of a keyframe vector.
 #[derive(Clone)]
@@ -45,6 +45,10 @@ impl<'a> Reader<'a> {
         let mut shift = 0u32;
         loop {
             let byte = self.byte()?;
+            // The tenth LEB128 byte may only carry one payload bit.
+            if shift == 63 && byte & 0x7e != 0 {
+                return Err(format!("V3 varint overflows at byte {}", self.pos));
+            }
             value |= u64::from(byte & 0x7F) << shift;
             shift += 7;
             if byte & 0x80 == 0 {
@@ -57,7 +61,18 @@ impl<'a> Reader<'a> {
     }
 
     fn u32(&mut self) -> Result<u32, String> {
-        Ok(self.varint()? as u32)
+        u32::try_from(self.varint()?).map_err(|_| format!("V3 u32 overflows at byte {}", self.pos))
+    }
+
+    /// Each counted record consumes at least one byte. Reject impossible
+    /// counts before reserving memory, and avoid eager huge allocations even
+    /// for a large but otherwise plausible input.
+    fn count(&mut self) -> Result<u32, String> {
+        let count = self.u32()?;
+        if count as usize > self.data.len().saturating_sub(self.pos) {
+            return Err(format!("V3 record count {count} exceeds remaining bytes at {}", self.pos));
+        }
+        Ok(count)
     }
 
     fn f32(&mut self) -> Result<f32, String> {
@@ -85,21 +100,29 @@ impl<'a> Reader<'a> {
         if len == 0 {
             return Ok(String::new());
         }
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| format!("V3 string length overflows at byte {}", self.pos))?;
         let slice = self
             .data
-            .get(self.pos..self.pos + len)
+            .get(self.pos..end)
             .ok_or_else(|| format!("V3 container ends unexpectedly at byte {0}", self.pos))?;
-        self.pos += len;
+        self.pos = end;
         Ok(String::from_utf8_lossy(slice).into_owned())
     }
 
     fn bytes(&mut self) -> Result<&'a [u8], String> {
         let len = self.u32()? as usize;
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| format!("V3 byte length overflows at byte {}", self.pos))?;
         let slice = self
             .data
-            .get(self.pos..self.pos + len)
+            .get(self.pos..end)
             .ok_or_else(|| format!("V3 container ends unexpectedly at byte {0}", self.pos))?;
-        self.pos += len;
+        self.pos = end;
         Ok(slice)
     }
 
@@ -144,8 +167,8 @@ struct RawFrame {
 
 /// Reads one bone channel (`parseChannel`): `0` means the channel is absent.
 fn parse_channel(reader: &mut Reader<'_>) -> Result<Vec<RawFrame>, String> {
-    let count = reader.u32()?;
-    let mut frames = Vec::with_capacity(count as usize);
+    let count = reader.count()?;
+    let mut frames = Vec::with_capacity((count as usize).min(4096));
     for _ in 0..count {
         let time = f64::from(reader.f32()?) / 20.0;
         let lerp_mode = reader.u32()?;
@@ -206,20 +229,31 @@ fn build_channel(raw: Vec<RawFrame>) -> Channel {
         previous = Some(end);
     }
     let total: f64 = out.iter().map(|frame| frame.length).sum();
-    Channel { frames: out, total }
+    Channel::new(out, total)
 }
 
-/// Skips the timeline section (`parseTimeLine`).
-fn skip_timeline(reader: &mut Reader<'_>) -> Result<(), String> {
+/// Reads the timeline section (`parseTimeLine`): Molang statements with their
+/// timestamp in frames (the same 20 Hz ticks the rest of the animation uses).
+fn parse_timeline(reader: &mut Reader<'_>) -> Result<Vec<(f64, Vec<String>)>, String> {
     let count = reader.u32()?;
+    if count > 100_000 {
+        return Err(format!("V3 timeline has an implausible group count {count}"));
+    }
+    let mut out = Vec::new();
     for _ in 0..count {
         let events = reader.u32()?;
-        for _ in 0..events {
-            reader.string()?;
+        if events > 100_000 {
+            return Err(format!("V3 timeline group has an implausible count {events}"));
         }
-        reader.f32()?;
+        let mut list = Vec::new();
+        for _ in 0..events {
+            list.push(reader.string()?);
+        }
+        let time = f64::from(reader.f32()?).max(0.0);
+        out.push((time, list));
     }
-    Ok(())
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(out)
 }
 
 /// Skips the sound effect section (`parseEffect`).
@@ -272,8 +306,11 @@ fn parse_animations(reader: &mut Reader<'_>, format: u32) -> Result<AnimFile, St
                 reader.u32()?; // override_previous_animation
             }
         }
-        let bone_count = reader.u32()?;
-        let mut bones = Vec::with_capacity(bone_count as usize);
+        let bone_count = reader.count()?;
+        if bone_count > 50_000 {
+            return Err(format!("V3 animation {name} has an implausible bone count {bone_count}"));
+        }
+        let mut bones = Vec::with_capacity((bone_count as usize).min(4096));
         for _ in 0..bone_count {
             let bone = reader.string()?;
             let rotation = parse_channel(reader)?;
@@ -286,7 +323,7 @@ fn parse_animations(reader: &mut Reader<'_>, format: u32) -> Result<AnimFile, St
                 scale: build_channel(scale),
             });
         }
-        skip_timeline(reader)?;
+        let timeline = parse_timeline(reader)?;
         if format > 9 {
             skip_effects(reader)?;
         }
@@ -298,6 +335,7 @@ fn parse_animations(reader: &mut Reader<'_>, format: u32) -> Result<AnimFile, St
                     .max(bone.position.total)
                     .max(bone.scale.total)
             })
+            .chain(timeline.iter().map(|(at, _)| *at))
             .fold(0.0f64, f64::max);
         let length = if length_seconds > 0.0 && length_seconds.is_finite() {
             length_seconds * 20.0
@@ -312,6 +350,7 @@ fn parse_animations(reader: &mut Reader<'_>, format: u32) -> Result<AnimFile, St
                 name,
                 sound_effects: Vec::new(),
                 particle_effects: Vec::new(),
+                timeline,
                 length,
                 looping: loop_mode == 1,
                 hold: loop_mode == 3,
@@ -335,9 +374,9 @@ fn skip_controllers(reader: &mut Reader<'_>, format: u32) -> Result<(), String> 
 }
 
 /// Reads one embedded image (`ParseSpecialImage`).
-fn parse_special_image(reader: &mut Reader<'_>) -> Result<Vec<u8>, String> {
+fn parse_special_image<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], String> {
     reader.string()?; // hash
-    Ok(reader.bytes()?.to_vec())
+    reader.bytes()
 }
 
 /// Model metadata used by the selection screen and the geometry description.
@@ -350,6 +389,7 @@ pub struct Meta {
     pub height_scale: f32,
     pub free: bool,
     pub default_texture: String,
+    pub roulette: RouletteData,
 }
 
 /// One parsed geometry: bones in render order plus the scales from the model header.
@@ -373,8 +413,8 @@ fn parse_models(reader: &mut Reader<'_>, format: u32) -> Result<ParsedGeometry, 
         rotation: [f32; 3],
         quads: Vec<Quad>,
     }
-    let bone_count = reader.u32()?;
-    let mut raw_bones: Vec<RawBone> = Vec::with_capacity(bone_count as usize);
+    let bone_count = reader.count()?;
+    let mut raw_bones: Vec<RawBone> = Vec::with_capacity((bone_count as usize).min(4096));
     for _ in 0..bone_count {
         let parent = reader.string()?;
         let cube_count = reader.u32()?;
@@ -465,8 +505,8 @@ fn parse_models(reader: &mut Reader<'_>, format: u32) -> Result<ParsedGeometry, 
         for _ in 0..extra {
             reader.string()?;
         }
-        let authors = reader.u32()?;
-        let mut author_names = Vec::with_capacity(authors as usize);
+        let authors = reader.count()?;
+        let mut author_names = Vec::with_capacity((authors as usize).min(4096));
         for _ in 0..authors {
             author_names.push(reader.string()?);
         }
@@ -506,6 +546,7 @@ fn parse_models(reader: &mut Reader<'_>, format: u32) -> Result<ParsedGeometry, 
             mirror: false,
             never_render: raw.dont_render,
             cubes: vec![Cube {
+                    transform:std::sync::OnceLock::new(),
                 quads: raw.quads.clone(),
                 pivot: [0.0; 3],
                 rotation: [0.0; 3],
@@ -554,7 +595,7 @@ fn parse_texture_files(
     for _ in 0..count {
         let name = reader.string()?;
         reader.string()?; // hash
-        let data = reader.bytes()?.to_vec();
+        let data = reader.bytes()?;
         let width = reader.u32()?;
         let height = reader.u32()?;
         let image_format = reader.u32()?;
@@ -578,13 +619,17 @@ fn parse_texture_files(
         }
         // Format 0 carries the raw RGBA8 pixels (top-left, row major) instead
         // of an encoded image file; PNG (2) and WebP (4) are the encoded ones.
-        let expected_raw = width as usize * height as usize * 4;
         if name.is_empty() {
             log::warn!("ysm: texture with empty name (format {image_format})");
             continue;
         }
         let (png, rgba) = match image_format {
             0 => {
+                if width == 0 || height == 0 || width > 2048 || height > 2048 {
+                    log::warn!("ysm: raw texture {name} has unsupported dimensions {width}x{height}");
+                    continue;
+                }
+                let expected_raw = width as usize * height as usize * 4;
                 if data.len() != expected_raw {
                     log::warn!(
                         "ysm: texture {name} raw RGBA holds {} bytes, expected {expected_raw}",
@@ -592,9 +637,9 @@ fn parse_texture_files(
                     );
                     continue;
                 }
-                (Vec::new(), Some(data))
+                (Vec::new(), Some(data.to_vec()))
             }
-            2 | 4 => (data, None),
+            2 | 4 => (data.to_vec(), None),
             _ => {
                 log::warn!("ysm: texture {name} has unsupported format {image_format}");
                 continue;
@@ -606,6 +651,7 @@ fn parse_texture_files(
             width,
             height,
             rgba,
+            decode_failed:false,
         });
     }
     Ok(())
@@ -615,74 +661,129 @@ fn parse_texture_files(
 fn parse_ysm_json(reader: &mut Reader<'_>, format: u32) -> Result<Meta, String> {
     let mut meta = Meta::default();
     reader.string()?; // sha256
-    if !reader.flag()? {
-        return Ok(meta);
-    }
-    if format <= 15 {
-        reader.u32()?;
-    }
-    meta.name = reader.string()?;
-    meta.tips = reader.string()?;
-    reader.string()?; // license type
-    reader.string()?; // license desc
-    let authors = reader.u32()?;
-    let mut names = Vec::with_capacity(authors as usize);
-    for _ in 0..authors {
-        reader.string()?; // author name
-        reader.string()?; // role
-        let contacts = reader.u32()?;
-        for _ in 0..contacts {
+    let is_new = reader.flag()?;
+    if is_new {
+        if format <= 15 {
+            reader.u32()?;
+        }
+        meta.name = reader.string()?;
+        meta.tips = reader.string()?;
+        reader.string()?; // license type
+        reader.string()?; // license desc
+        let authors = reader.u32()?;
+        if authors > 10_000 {
+            return Err(format!("V3 ysm.json has an implausible author count {authors}"));
+        }
+        let mut names = Vec::new();
+        for _ in 0..authors {
+            reader.string()?; // author name
+            reader.string()?; // role
+            let contacts = reader.u32()?;
+            if contacts > 10_000 {
+                return Err(format!("V3 ysm.json author has an implausible contact count {contacts}"));
+            }
+            for _ in 0..contacts {
+                reader.string()?;
+                reader.string()?;
+            }
+            reader.string()?; // comment
+            names.push(String::new());
+        }
+        let _ = names;
+        let links = reader.u32()?;
+        if links > 10_000 {
+            return Err(format!("V3 ysm.json has an implausible link count {links}"));
+        }
+        for _ in 0..links {
             reader.string()?;
             reader.string()?;
         }
-        reader.string()?; // comment
-        names.push(String::new());
     }
-    let _ = names;
-    let links = reader.u32()?;
-    for _ in 0..links {
-        reader.string()?;
-        reader.string()?;
+    // Matches YSMBinaryDeserializer.parseYSMJson: an old (isNewVersionYsm == 0)
+    // format <= 15 payload ends here; newer formats always carry properties.
+    if !is_new && format <= 15 {
+        return Ok(meta);
     }
     meta.width_scale = reader.f32()?;
     meta.height_scale = reader.f32()?;
     let extra = reader.u32()?;
+    if extra > 100_000 {
+        return Err(format!("V3 ysm.json has an implausible extra animation count {extra}"));
+    }
     for _ in 0..extra {
-        reader.string()?;
-        reader.string()?;
+        meta.roulette.entries.push(RouletteEntry {
+            key: reader.string()?,
+            label: reader.string()?,
+        });
     }
     if format > 9 {
         let buttons = reader.u32()?;
+        if buttons > 10_000 {
+            return Err(format!("V3 ysm.json has an implausible button count {buttons}"));
+        }
         for _ in 0..buttons {
-            reader.string()?; // id
-            reader.string()?; // name
-            let sound = reader.string()?;
-            let _ = sound;
-            let forms = reader.u32()?;
-            for _ in 0..forms {
-                reader.string()?; // type
-                reader.string()?; // title
-                reader.string()?; // description
-                reader.string()?; // value
+            let id = reader.string()?;
+            let name = reader.string()?;
+            // Layout (YSMBinaryDeserializer.java 575-612 / YSMParserV3.cs):
+            // id, name, buttonPadding (varint), configurationFormsCount.
+            let _button_padding = reader.u32()?;
+            let form_count = reader.u32()?;
+            if form_count > 10_000 {
+                return Err(format!("V3 ysm.json button {id} has an implausible form count {form_count}"));
+            }
+            let mut forms = Vec::new();
+            for _ in 0..form_count {
+                let kind = reader.string()?;
+                let title = reader.string()?;
+                let description = reader.string()?;
+                let value = reader.string()?;
                 let step = reader.f32()?;
                 let min = reader.f32()?;
                 let max = reader.f32()?;
-                let _ = (step, min, max);
-                let labels = reader.u32()?;
-                for _ in 0..labels {
-                    reader.string()?;
-                    reader.string()?;
+                let label_count = reader.u32()?;
+                if label_count > 50_000 {
+                    return Err(format!("V3 ysm.json button {id} has an implausible label count {label_count}"));
                 }
+                let mut labels = Vec::new();
+                for _ in 0..label_count {
+                    labels.push((reader.string()?, reader.string()?));
+                }
+                forms.push(RouletteForm {
+                    kind,
+                    title,
+                    description,
+                    value,
+                    step,
+                    min,
+                    max,
+                    labels,
+                });
             }
+            meta.roulette.buttons.push(RouletteButton {
+                id,
+                name,
+                sound: String::new(),
+                forms,
+            });
         }
-        let classify = reader.u32()?;
-        for _ in 0..classify {
-            reader.string()?; // id
-            let entries = reader.u32()?;
-            for _ in 0..entries {
-                reader.string()?;
-                reader.string()?;
+        let classify_count = reader.u32()?;
+        if classify_count > 10_000 {
+            return Err(format!("V3 ysm.json has an implausible classify count {classify_count}"));
+        }
+        for _ in 0..classify_count {
+            let id = reader.string()?;
+            let entry_count = reader.u32()?;
+            if entry_count > 100_000 {
+                return Err(format!("V3 ysm.json classify {id} has an implausible entry count {entry_count}"));
             }
+            let mut entries = Vec::new();
+            for _ in 0..entry_count {
+                entries.push(RouletteEntry {
+                    key: reader.string()?,
+                    label: reader.string()?,
+                });
+            }
+            meta.roulette.classify.push(RouletteClassify { id, entries });
         }
     }
     meta.default_texture = reader.string()?;
@@ -703,6 +804,9 @@ fn parse_ysm_json(reader: &mut Reader<'_>, format: u32) -> Result<Meta, String> 
         reader.string()?; // gui_foreground
         reader.string()?; // gui_background
         let avatars = reader.u32()?;
+        if avatars > 10_000 {
+            return Err(format!("V3 ysm.json has an implausible avatar count {avatars}"));
+        }
         for _ in 0..avatars {
             reader.string()?; // name
             reader.bytes()?;
@@ -869,11 +973,11 @@ fn parse_sub_entity(reader: &mut Reader<'_>, format: u32) -> Result<SubEntity, S
             reader.u32()?;
         }
     }
-    if !basic.is_empty() && usable_basic_image(image_format, &basic, width, height) {
+    if !basic.is_empty() && usable_basic_image(image_format, basic, width, height) {
         let (png, rgba) = if image_format == 0 {
-            (Vec::new(), Some(basic))
+            (Vec::new(), Some(basic.to_vec()))
         } else {
-            (basic, None)
+            (basic.to_vec(), None)
         };
         textures.push(Texture {
             name: String::new(), // filled in by the caller per sub-model name
@@ -881,14 +985,15 @@ fn parse_sub_entity(reader: &mut Reader<'_>, format: u32) -> Result<SubEntity, S
             width,
             height,
             rgba,
+            decode_failed:false,
         });
     }
     parse_models(reader, format)?;
     let names = match header_name {
         Some(name) => vec![name],
         None => {
-            let count = reader.u32()?;
-            let mut names = Vec::with_capacity(count as usize);
+            let count = reader.count()?;
+            let mut names = Vec::with_capacity((count as usize).min(4096));
             for _ in 0..count {
                 let mut name = reader.string()?;
                 if let Some(at) = name.find(':') {
@@ -912,7 +1017,8 @@ fn parse_sub_entity(reader: &mut Reader<'_>, format: u32) -> Result<SubEntity, S
 /// are encoded images; format 0 is raw RGBA whose size must match the header.
 fn usable_basic_image(image_format: u32, basic: &[u8], width: u32, height: u32) -> bool {
     match image_format {
-        0 => basic.len() == width as usize * height as usize * 4,
+        0 => width > 0 && height > 0 && width <= 2048 && height <= 2048
+            && basic.len() == width as usize * height as usize * 4,
         2 | 4 => true,
         _ => false,
     }
@@ -974,33 +1080,40 @@ fn parse_controllers_body(
     for _ in 0..count {
         let controller_name = reader.string()?;
         let mut initial_state = reader.string()?;
-        let states = reader.u32()?;
-        let mut list = Vec::with_capacity(states as usize);
+        let states = reader.count()?;
+        let mut list = Vec::with_capacity((states as usize).min(4096));
         for _ in 0..states {
             let state_name = reader.string()?;
-            let animations = reader.u32()?;
-            let mut names = Vec::with_capacity(animations as usize);
+            let animations = reader.count()?;
+            let mut names = Vec::with_capacity((animations as usize).min(4096));
             for _ in 0..animations {
                 let name = reader.string()?;
-                let _condition = reader.string()?;
+                let condition = reader.string()?;
                 if !name.is_empty() {
-                    names.push(name);
+                    names.push(StateAnimation::build(
+                        name,
+                        if condition.trim().is_empty() {
+                            None
+                        } else {
+                            Some(condition)
+                        },
+                    ));
                 }
             }
-            let transitions = reader.u32()?;
-            let mut edges = Vec::with_capacity(transitions as usize);
+            let transitions = reader.count()?;
+            let mut edges = Vec::with_capacity((transitions as usize).min(4096));
             for _ in 0..transitions {
                 let to = reader.string()?;
                 let condition = reader.string()?;
                 edges.push(Transition::build(to, condition));
             }
-            let on_entry_count = reader.u32()?;
-            let mut on_entry = Vec::with_capacity(on_entry_count as usize);
+            let on_entry_count = reader.count()?;
+            let mut on_entry = Vec::with_capacity((on_entry_count as usize).min(4096));
             for _ in 0..on_entry_count {
                 on_entry.push(reader.string()?);
             }
-            let on_exit_count = reader.u32()?;
-            let mut on_exit = Vec::with_capacity(on_exit_count as usize);
+            let on_exit_count = reader.count()?;
+            let mut on_exit = Vec::with_capacity((on_exit_count as usize).min(4096));
             for _ in 0..on_exit_count {
                 on_exit.push(reader.string()?);
             }
@@ -1053,9 +1166,13 @@ fn legacy_texture(
     name: &str,
     textures: &mut Vec<Texture>,
 ) -> Result<(), String> {
-    let data = reader.bytes()?.to_vec();
+    let data = reader.bytes()?;
     let width = reader.u32()?;
     let height = reader.u32()?;
+    if width == 0 || height == 0 || width > 2048 || height > 2048 {
+        log::warn!("ysm: legacy texture {name} has unsupported dimensions {width}x{height}");
+        return Ok(());
+    }
     let expected = width as usize * height as usize * 4;
     if data.len() != expected {
         return Err(format!(
@@ -1068,7 +1185,8 @@ fn legacy_texture(
         png: Vec::new(),
         width,
         height,
-        rgba: Some(data),
+        rgba: Some(data.to_vec()),
+        decode_failed:false,
     });
     Ok(())
 }
@@ -1118,9 +1236,7 @@ fn parse_legacy(reader: &mut Reader<'_>, format: u32) -> Result<V3Content, Strin
             continue;
         }
         let anim = parse_animations(reader, format)?;
-        if animation_model_name_legacy(model_id) == "main" {
-            anims.push(("main".to_owned(), anim));
-        }
+        anims.push((animation_model_name_legacy(model_id), anim));
     }
 
     if format > 9 {
@@ -1357,6 +1473,42 @@ fn merge_meta(mut base: Meta, newer: Meta) -> Meta {
     if !newer.default_texture.is_empty() {
         base.default_texture = newer.default_texture;
     }
+    if !newer.roulette.is_empty() {
+        base.roulette = newer.roulette;
+    }
     base.free = newer.free;
     base
+}
+
+
+#[cfg(test)]
+mod bounded_reader_tests {
+    use super::{Reader, usable_basic_image};
+
+    #[test]
+    fn rejects_impossible_record_counts_before_reserving() {
+        let mut reader = Reader::new(&[0xff, 0xff, 0xff, 0xff, 0x0f]);
+        assert!(reader.count().is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_u32_and_overflowing_varints() {
+        let mut reader = Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x10]);
+        assert!(reader.u32().is_err());
+        let mut reader = Reader::new(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]);
+        assert!(reader.varint().is_err());
+    }
+
+    #[test]
+    fn raw_image_dimensions_are_bounded() {
+        assert!(!usable_basic_image(0, &[], u32::MAX, u32::MAX));
+        assert!(!usable_basic_image(0, &[], 0, 0));
+        assert!(usable_basic_image(0, &[0; 4], 1, 1));
+    }
+
+    #[test]
+    fn accepts_plausible_count() {
+        let mut reader = Reader::new(&[2, 0, 0]);
+        assert_eq!(reader.count().unwrap(), 2);
+    }
 }
