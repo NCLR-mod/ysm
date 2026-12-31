@@ -580,7 +580,7 @@ fn parse_texture_files(
     for _ in 0..count {
         let name = reader.string()?;
         reader.string()?; // hash
-        let data = reader.bytes()?.to_vec();
+        let data = reader.bytes()?;
         let width = reader.u32()?;
         let height = reader.u32()?;
         let image_format = reader.u32()?;
@@ -604,13 +604,17 @@ fn parse_texture_files(
         }
         // Format 0 carries the raw RGBA8 pixels (top-left, row major) instead
         // of an encoded image file; PNG (2) and WebP (4) are the encoded ones.
-        let expected_raw = width as usize * height as usize * 4;
         if name.is_empty() {
             log::warn!("ysm: texture with empty name (format {image_format})");
             continue;
         }
         let (png, rgba) = match image_format {
             0 => {
+                if width == 0 || height == 0 || width > 2048 || height > 2048 {
+                    log::warn!("ysm: raw texture {name} has unsupported dimensions {width}x{height}");
+                    continue;
+                }
+                let expected_raw = width as usize * height as usize * 4;
                 if data.len() != expected_raw {
                     log::warn!(
                         "ysm: texture {name} raw RGBA holds {} bytes, expected {expected_raw}",
@@ -618,9 +622,9 @@ fn parse_texture_files(
                     );
                     continue;
                 }
-                (Vec::new(), Some(data))
+                (Vec::new(), Some(data.to_vec()))
             }
-            2 | 4 => (data, None),
+            2 | 4 => (data.to_vec(), None),
             _ => {
                 log::warn!("ysm: texture {name} has unsupported format {image_format}");
                 continue;
@@ -1146,9 +1150,13 @@ fn legacy_texture(
     name: &str,
     textures: &mut Vec<Texture>,
 ) -> Result<(), String> {
-    let data = reader.bytes()?.to_vec();
+    let data = reader.bytes()?;
     let width = reader.u32()?;
     let height = reader.u32()?;
+    if width == 0 || height == 0 || width > 2048 || height > 2048 {
+        log::warn!("ysm: legacy texture {name} has unsupported dimensions {width}x{height}");
+        return Ok(());
+    }
     let expected = width as usize * height as usize * 4;
     if data.len() != expected {
         return Err(format!(
@@ -1161,7 +1169,7 @@ fn legacy_texture(
         png: Vec::new(),
         width,
         height,
-        rgba: Some(data),
+        rgba: Some(data.to_vec()),
         decode_failed:false,
     });
     Ok(())
@@ -1455,3 +1463,4 @@ fn merge_meta(mut base: Meta, newer: Meta) -> Meta {
     base.free = newer.free;
     base
 }
+
