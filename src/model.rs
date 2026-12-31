@@ -791,40 +791,27 @@ fn load_container(id: &str, container: crypto::Container) -> Result<ModelEntry, 
 /// textures) as found in V1/V2 containers, `.zip`/`.7z` archives and raw
 /// model folders.
 pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry, String> {
-    let mut main_json: Option<Vec<u8>> = None;
-    let mut anim_json: Option<Vec<u8>> = None;
-    let mut arm_anim_json: Vec<Vec<u8>> = Vec::new();
-    let mut extra_anim_json: Vec<Vec<u8>> = Vec::new();
-    let mut textures = Vec::new();
+    let mut main_json: Option<&[u8]> = None;
+    let mut anim_json: Option<&[u8]> = None;
+    let mut arm_anim_json: Vec<&[u8]> = Vec::new();
+    let mut extra_anim_json: Vec<&[u8]> = Vec::new();
     for (name, bytes) in &files {
         let lower = name.to_ascii_lowercase();
         let base = base_name(&lower);
         if base == "main.json" {
-            main_json = Some(bytes.clone());
+            main_json = Some(bytes.as_slice());
         } else if base == "main.animation.json" {
-            anim_json = Some(bytes.clone());
+            anim_json = Some(bytes.as_slice());
         } else if base.ends_with(".animation.json") && base.contains("arm") {
-            arm_anim_json.push(bytes.clone());
+            arm_anim_json.push(bytes.as_slice());
         } else if base.ends_with(".animation.json") && base.contains("extra") {
-            extra_anim_json.push(bytes.clone());
-        } else if [".png",".webp",".jpg",".jpeg",".avif"].iter().any(|ext|lower.ends_with(ext)) {
-            match image_size(bytes).or_else(|| (bytes.len()>12 && &bytes[4..8]==b"ftyp").then_some((0,0))) {
-                Some((width, height)) => textures.push(Texture {
-                    name: base,
-                    png: bytes.clone(),
-                    width,
-                    height,
-                    rgba: None,
-                    decode_failed:false,
-                }),
-                None => log::warn!("ysm: texture {name} in {id}: unsupported image header"),
-            }
+            extra_anim_json.push(bytes.as_slice());
         }
     }
     let main_json = main_json.ok_or("container has no main.json")?;
-    let mut geo = geo::parse(&String::from_utf8_lossy(&main_json))?;
+    let mut geo = geo::parse(&String::from_utf8_lossy(main_json))?;
     let mut anims = match anim_json {
-        Some(bytes) => match anim::parse(&String::from_utf8_lossy(&bytes)) {
+        Some(bytes) => match anim::parse(&String::from_utf8_lossy(bytes)) {
             Ok(anims) => anims,
             Err(error) => {
                 log::warn!("ysm: animations of {id}: {error}");
@@ -834,13 +821,13 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
         None => AnimFile::default(),
     };
     for bytes in arm_anim_json {
-        match anim::parse(&String::from_utf8_lossy(&bytes)) {
+        match anim::parse(&String::from_utf8_lossy(bytes)) {
             Ok(arm) => merge_anim_file(&mut anims, arm),
             Err(error) => log::warn!("ysm: arm animations of {id}: {error}"),
         }
     }
     for bytes in extra_anim_json {
-        match anim::parse(&String::from_utf8_lossy(&bytes)) {
+        match anim::parse(&String::from_utf8_lossy(bytes)) {
             Ok(extra) => merge_anim_file(&mut anims, extra),
             Err(error) => log::warn!("ysm: extra animations of {id}: {error}"),
         }
@@ -849,8 +836,28 @@ pub fn load_files(id: &str, files: Vec<(String, Vec<u8>)>) -> Result<ModelEntry,
     let mut physics = crate::physics::PhysicsBank::default();
     let mut roulette = RouletteData::default();
     attach_extras(&files, &mut geo, &mut controllers, &mut physics, &mut roulette);
-    textures.sort_by(|a, b| a.name.cmp(&b.name));
     let default_texture = default_texture_from_files(&files);
+    // Move the encoded image buffers out of the archive instead of keeping
+    // a second copy of every skin alongside the extracted files.
+    let mut textures = Vec::new();
+    for (name, bytes) in files {
+        let lower = name.to_ascii_lowercase();
+        let base = base_name(&lower);
+        if [".png", ".webp", ".jpg", ".jpeg", ".avif"].iter().any(|ext| lower.ends_with(ext)) {
+            match image_size(&bytes).or_else(|| (bytes.len() > 12 && &bytes[4..8] == b"ftyp").then_some((0, 0))) {
+                Some((width, height)) => textures.push(Texture {
+                    name: base,
+                    png: bytes,
+                    width,
+                    height,
+                    rgba: None,
+                    decode_failed: false,
+                }),
+                None => log::warn!("ysm: texture {name} in {id}: unsupported image header"),
+            }
+        }
+    }
+    textures.sort_by(|a, b| a.name.cmp(&b.name));
     prioritize_default_texture(&mut textures, default_texture.as_deref());
     let display = if geo.name.is_empty() {
         id.to_owned()
@@ -912,3 +919,4 @@ fn oversized_texture_is_rejected_before_decode() {
     assert!(check_dimensions(2049,1).is_err());
     assert!(check_dimensions(2048,2048).is_ok());
 }
+
