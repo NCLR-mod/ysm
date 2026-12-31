@@ -38,7 +38,7 @@ pub enum Stmt {
 
 #[derive(Clone, Debug)]
 pub struct Program {
-    pub statements: Vec<Stmt>,
+    pub statements: std::sync::Arc<[Stmt]>,
 }
 
 /// Variables visible while evaluating an expression. Base query values are
@@ -79,6 +79,10 @@ impl<'a> Vars<'a> {
             .unwrap_or(0.0)
     }
     pub fn set(&mut self, name: &str, value: f64) {
+        if let Some(slot) = self.locals.get_mut(name) {
+            *slot = value;
+            return;
+        }
         self.locals.insert(canonical(name), value);
     }
 }
@@ -385,17 +389,17 @@ pub fn parse(text: &str) -> Result<Program, String> {
             return Err(format!("unexpected {:?} after Molang statement", parser.peek()));
         }
     }
-    Ok(Program { statements })
+    Ok(Program { statements: statements.into() })
 }
 
 impl Program {
     pub fn eval(&self, vars: &mut Vars<'_>) -> f64 {
         let mut last = 0.0;
-        for stmt in &self.statements {
+        for stmt in self.statements.iter() {
             match stmt {
                 Stmt::Assign(name, expr) => {
                     let value = eval_expr(expr, vars);
-                    vars.locals.insert(name.clone(), value);
+                    vars.set(name, value);
                     last = value;
                 }
                 Stmt::Return(expr) => return eval_expr(expr, vars),
@@ -633,4 +637,18 @@ pub fn parse_cached(text: &str) -> Result<Program, String> {
         return Ok(parsed);
     }
     parse(text)
+}
+
+
+#[cfg(test)]
+mod shared_program_tests {
+    use super::*;
+
+    #[test]
+    fn cloned_program_shares_ast_and_keeps_assignment_semantics() {
+        let program = parse("v.x = 1; v.x = v.x + 2; return v.x;").unwrap();
+        let clone = program.clone();
+        assert!(std::sync::Arc::ptr_eq(&program.statements, &clone.statements));
+        assert_eq!(clone.eval(&mut Vars::new(&[])), 3.0);
+    }
 }
