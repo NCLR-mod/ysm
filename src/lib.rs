@@ -126,6 +126,7 @@ struct State {
     selected: Option<String>,
     texture_index: usize,
     active: Option<ActiveTextures>,
+    texture_retry: Option<(String, usize, u64)>,
     anims: HashMap<u32, render::AnimMemory>,
     import_poll: u32,
     import_status: Option<String>,
@@ -268,6 +269,7 @@ impl Default for State {
             selected: None,
             texture_index: 0,
             active: None,
+            texture_retry: None,
             anims: HashMap::new(),
             import_poll: 0,
             import_status: None,
@@ -1295,6 +1297,13 @@ fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
         state.texture_index = 0;
     }
     let texture_index = state.texture_index;
+    let now = host.millis();
+    if state.texture_retry.as_ref().is_some_and(|(model, texture, after)| {
+        model == &model_id && *texture == texture_index && now < *after
+    }) {
+        return;
+    }
+    state.texture_retry = None;
     if let Some(active) = &state.active
         && active.model == model_id
         && active.texture == texture_index
@@ -1370,6 +1379,7 @@ fn activate_textures(host: &mut dyn ClientHost, state: &mut State) {
             }
         }
         Err(error) => {
+            state.texture_retry = Some((model_id.clone(), texture_index, now.saturating_add(2000)));
             log::warn!("ysm: cannot create texture {sprite} for {model_id}: {error:?}");
             state.import_status = Some(format!("贴图创建失败：{error:?}"));
         }
@@ -3510,6 +3520,10 @@ impl Hooks for Ysm {
             // allocate or submit them. The original quad path is restored.
 
             if work_tick%10==0 && host.mod_screen()!=Some(MOD){trim_decoded_textures(state);}
+            if work_tick % 100 == 0 {
+                let now = host.millis();
+                state.anims.retain(|id, memory| *id <= 2 || now.saturating_sub(memory.last_used_millis) <= 30_000);
+            }
             if state.dirty && host.millis().saturating_sub(state.saved_at) > 400 {
                 state.dirty = false;
                 state.saved_at = host.millis();
@@ -3707,6 +3721,7 @@ impl Hooks for Ysm {
             memory.physics = entry.physics.clone();
         }
         let now = host.millis();
+        memory.last_used_millis = now;
         let values = render::base_vars(&pose, pose.age - memory.start);
         let mut vars = crate::molang::Vars::new(&values);
         render::apply_extra_vars(&mut vars, &pose);
@@ -3736,7 +3751,8 @@ impl Hooks for Ysm {
                 state.pose_history.remove(0);
             }
         }
-        let cues = if hidden.is_empty() {
+        let cues = render::frame_cues(memory, &animation);
+        if hidden.is_empty() {
             render::draw(
                 &entry.geo,
                 &animation,
@@ -4636,3 +4652,4 @@ impl Hooks for Ysm {
         }
     }
 }
+
